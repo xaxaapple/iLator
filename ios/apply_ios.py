@@ -78,6 +78,14 @@ edit('runtime/frameworks/darwin_compat_shims.cpp', 'register UIKit shims', 'regi
 edit('android-app/CMakeLists.txt', 'CMake source list', 'uikit_shims.cpp', insert_after(
     r'[ \t]*"\$\{RUNTIME_DIR\}/frameworks/core_haptics\.cpp"\n', '    "${RUNTIME_DIR}/frameworks/uikit_shims.cpp"\n'))
 
+
+edit('runtime/darwin/darwin_errno_fs.cpp', 'path remap for iOS bundles (declaration)', 'uikit_remap_path(const std::string& path);', insert_after(
+    r'#include "sd_reads\.hpp"\n',
+    '\nnamespace machlator::frameworks { std::string uikit_remap_path(const std::string& path); }\n'))
+edit('runtime/darwin/darwin_errno_fs.cpp', 'path remap for iOS bundles (use)', 'p = machlator::frameworks::uikit_remap_path(p);', insert_before(
+    r'[ \t]*auto ends_with_ci = \[&\]\(const char\* suffix\) \{',
+    '    p = machlator::frameworks::uikit_remap_path(p);  // an iOS app: bundlePath/Frameworks is next to the executable\n'))
+
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
             val ipas = runCatching {

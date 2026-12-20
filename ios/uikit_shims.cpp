@@ -7,6 +7,8 @@
 // runtime, which is the work list for the next build.
 //
 // Written without a device to run it on: see docs/ios.md for what is known and what is a guess.
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -23,6 +25,8 @@
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+
+extern "C" void* darwin_dlopen(const char* path, int mode);  // the runtime's dlopen (darwin_sysctl_env.cpp)
 
 namespace machlator::frameworks {
 namespace {
@@ -279,6 +283,62 @@ void enable_ios_bundle() {
     MLR_LOGI(kTag, "iOS bundle: bundlePath is %s/Contents/Resources", app_bundle_dir().c_str());
 }
 
+// --- NSBundle of a framework inside the app (UnityFramework.framework): loaded through the runtime's dlopen --------------
+// The shims answer -load with NO for a bundle on the disk. Unity's main() does [bundle load] and then asks for
+// [bundle principalClass] (Info.plist NSPrincipalClass) to get its UnityFramework instance.
+std::mutex g_bundle_mtx;
+std::unordered_map<std::string, bool> g_bundle_loaded;
+
+std::string plist_string(objc::ObjcObject* bundle, const char* key) {
+    void* v = send<void*>(bundle, "objectForInfoDictionaryKey:", kept_string(key));
+    return v ? cf_string_utf8(v) : std::string();
+}
+bool dbundle_load_impl(objc::ObjcObject* self) {
+    const std::string base = cf_string_utf8(send<void*>(self, "bundlePath"));
+    {
+        std::lock_guard lock(g_bundle_mtx);
+        auto it = g_bundle_loaded.find(base);
+        if (it != g_bundle_loaded.end()) return it->second;
+    }
+    std::string exe = plist_string(self, "CFBundleExecutable");
+    if (exe.empty()) {
+        size_t slash = base.find_last_of('/');
+        exe = base.substr(slash == std::string::npos ? 0 : slash + 1);
+        const size_t dot = exe.find('.');
+        if (dot != std::string::npos) exe.erase(dot);
+    }
+    bool ok = false;
+    for (const std::string& path : {base + "/" + exe, base + "/Contents/MacOS/" + exe}) {
+        if (::access(path.c_str(), F_OK) != 0) continue;
+        MLR_LOGI(kTag, "-[NSBundle load] %s: dlopen(%s)", base.c_str(), path.c_str());
+        ok = darwin_dlopen(path.c_str(), 2) != nullptr;
+        break;
+    }
+    if (!ok) MLR_LOGW(kTag, "-[NSBundle load] %s: no loadable executable '%s'", base.c_str(), exe.c_str());
+    std::lock_guard lock(g_bundle_mtx);
+    g_bundle_loaded[base] = ok;
+    return ok;
+}
+bool dbundle_load(objc::ObjcObject* self, objc::SEL) { return dbundle_load_impl(self); }
+bool dbundle_loadError(objc::ObjcObject* self, objc::SEL, void** err) {
+    if (err) *err = nullptr;
+    return dbundle_load_impl(self);
+}
+bool dbundle_isLoaded(objc::ObjcObject* self, objc::SEL) {
+    const std::string base = cf_string_utf8(send<void*>(self, "bundlePath"));
+    std::lock_guard lock(g_bundle_mtx);
+    auto it = g_bundle_loaded.find(base);
+    return it != g_bundle_loaded.end() && it->second;
+}
+void* dbundle_principalClass(objc::ObjcObject* self, objc::SEL) {
+    if (!dbundle_isLoaded(self, nullptr)) return nullptr;
+    const std::string name = plist_string(self, "NSPrincipalClass");
+    if (name.empty()) return nullptr;
+    void* c = objc::lookup_class(name.c_str());
+    MLR_LOGI(kTag, "-[NSBundle principalClass] '%s' -> %p", name.c_str(), c);
+    return c;
+}
+
 // --- touches: the Android pointer -> one UITouch ----------------------------------------------------------------------
 struct PendingTouch { int phase; float nx, ny; };
 std::mutex g_touch_mtx;
@@ -380,6 +440,19 @@ void ui_noop_fn() {}
 
 // ---- called from frameworks_core.cpp ---------------------------------------------------------------------------------------
 bool uikit_active() { return g_active.load(std::memory_order_relaxed); }
+
+// An iOS app looks for its frameworks under bundlePath/Frameworks, and bundlePath is Contents/Resources here (that is
+// where Data/ is). IpaInstaller keeps Frameworks next to the executable, where the binary's rpath points.
+std::string uikit_remap_path(const std::string& path) {
+    if (!g_ios_bundle) return path;
+    static const std::string from = app_bundle_dir() + "/Contents/Resources/Frameworks";
+    static const std::string to = app_bundle_dir() + "/Contents/MacOS/Frameworks";
+    if (path.size() >= from.size() && path.compare(0, from.size(), from) == 0 &&
+        (path.size() == from.size() || path[from.size()] == '/')) {
+        return to + path.substr(from.size());
+    }
+    return path;
+}
 
 void uikit_note_pointer(float nx, float ny) {
     if (!uikit_active() || !std::isfinite(nx) || !std::isfinite(ny)) return;
@@ -591,6 +664,15 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
         auto it = bundle->methods.find(std::string_view("bundlePath"));
         if (it != bundle->methods.end()) g_orig_bundle_path = it->second;
         register_method(bundle, "bundlePath", imp(&nsbundle_bundlePath));
+    }
+    if (objc::ObjcClass* disk = find_class("MLRDiskBundle")) {
+        register_method(disk, "load", imp(&dbundle_load));
+        register_method(disk, "loadAndReturnError:", imp(&dbundle_loadError));
+        register_method(disk, "preflightAndReturnError:", imp(&dbundle_loadError));
+        register_method(disk, "isLoaded", imp(&dbundle_isLoaded));
+        register_method(disk, "principalClass", imp(&dbundle_principalClass));
+    } else {
+        MLR_LOGW(kTag, "MLRDiskBundle is not registered: -[NSBundle load] of a framework in the app stays NO");
     }
     if (plist_says_ios(app_bundle_dir())) enable_ios_bundle();
 
