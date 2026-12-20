@@ -490,6 +490,74 @@ uint8_t* ui_getsectiondata(const uint8_t* mh, const char* seg, const char* sect,
     }
     return nullptr;
 }
+// --- NSMapTable (Foundation, missing in the shims; UnityFramework's DisplayManager keeps its per-screen data in one) ---------
+struct MapObj : objc::ObjcObject { void* impl; };
+struct MapImpl {
+    std::mutex m;
+    std::unordered_map<void*, void*> kv;  // keys by identity (pointer), as NSMapTable with pointer options
+};
+objc::ObjcClass* g_cls_maptable = nullptr;
+MapImpl* map_impl(objc::ObjcObject* o) {
+    auto* m = static_cast<MapObj*>(o);
+    if (!m->impl) m->impl = new MapImpl();
+    return static_cast<MapImpl*>(m->impl);
+}
+void* map_new(objc::ObjcClass*, objc::SEL) {
+    auto* o = static_cast<MapObj*>(objc::alloc_object(g_cls_maptable, sizeof(MapObj)));
+    o->impl = nullptr;
+    return o;
+}
+void* map_new2(objc::ObjcClass* c, objc::SEL s, uint64_t, uint64_t) { return map_new(c, s); }
+void* map_self(objc::ObjcObject* self, objc::SEL) { return self; }
+void* map_self3(objc::ObjcObject* self, objc::SEL, uint64_t, uint64_t, uint64_t) { return self; }
+void map_set(objc::ObjcObject* self, objc::SEL, void* obj, void* key) {
+    MapImpl* m = map_impl(self);
+    if (obj) objc::retain_object(static_cast<objc::ObjcObject*>(obj));
+    std::lock_guard lock(m->m);
+    m->kv[key] = obj;
+}
+void* map_get(objc::ObjcObject* self, objc::SEL, void* key) {
+    MapImpl* m = map_impl(self);
+    std::lock_guard lock(m->m);
+    auto it = m->kv.find(key);
+    return it == m->kv.end() ? nullptr : it->second;
+}
+void map_remove(objc::ObjcObject* self, objc::SEL, void* key) {
+    MapImpl* m = map_impl(self);
+    std::lock_guard lock(m->m);
+    m->kv.erase(key);
+}
+void map_clear(objc::ObjcObject* self, objc::SEL) {
+    MapImpl* m = map_impl(self);
+    std::lock_guard lock(m->m);
+    m->kv.clear();
+}
+uint64_t map_count(objc::ObjcObject* self, objc::SEL) {
+    MapImpl* m = map_impl(self);
+    std::lock_guard lock(m->m);
+    return m->kv.size();
+}
+
+// An object that answers -init... with itself: the stand-in for UIKit classes that only have to exist (text views, gesture
+// recognizers, toolbars). The runtime answers an unimplemented -init with nil, and the code after it then reads a field of nil.
+void* ui_self(objc::ObjcObject* self, objc::SEL) { return self; }
+void* ui_self1(objc::ObjcObject* self, objc::SEL, void*) { return self; }
+void* ui_self2(objc::ObjcObject* self, objc::SEL, void*, void*) { return self; }
+void* ui_self3(objc::ObjcObject* self, objc::SEL, int64_t, void*, void*) { return self; }
+void* ui_self_rect(objc::ObjcObject* self, objc::SEL, Rect) { return self; }
+void* placeholder_of(objc::ObjcClass* c) {
+    static std::mutex m;
+    static std::unordered_map<objc::ObjcClass*, void*> made;
+    std::lock_guard lock(m);
+    auto it = made.find(c);
+    if (it != made.end()) return it->second;
+    void* o = objc::alloc_object(c, sizeof(objc::ObjcObject));
+    made.emplace(c, o);
+    return o;
+}
+Rect coord_identity(objc::ObjcObject*, objc::SEL, Rect r, void*) { return r; }
+Point coord_identity_pt(objc::ObjcObject*, objc::SEL, Point p, void*) { return p; }
+void* screen_coord_space(objc::ObjcObject* self, objc::SEL) { return self; }
 bool ui_false_fn() { return false; }
 void ui_noop_fn() {}
 }  // namespace
@@ -716,6 +784,61 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     register_method(ui_window, "setWindowLevel:", imp(+[](objc::ObjcObject*, objc::SEL, double) {}));
     register_method(ui_window, "screen", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return screen_main(nullptr, nullptr); }));
     register_method(ui_window, "safeAreaInsets", imp(+[](objc::ObjcObject*, objc::SEL) -> Insets { return {0, 0, 0, 0}; }));
+
+    // NSMapTable
+    g_cls_maptable = ensure_class("NSMapTable", nsobj, sizeof(MapObj));
+    for (const char* n : {"mapTableWithKeyOptions:valueOptions:"}) register_class_method(g_cls_maptable, n, imp(&map_new2));
+    for (const char* n : {"strongToStrongObjectsMapTable", "weakToStrongObjectsMapTable", "strongToWeakObjectsMapTable",
+                          "weakToWeakObjectsMapTable", "mapTableWithStrongToStrongObjects", "mapTableWithWeakToStrongObjects",
+                          "mapTableWithStrongToWeakObjects", "mapTableWithWeakToWeakObjects"}) {
+        register_class_method(g_cls_maptable, n, imp(&map_new));
+    }
+    register_method(g_cls_maptable, "init", imp(&map_self));
+    register_method(g_cls_maptable, "initWithKeyOptions:valueOptions:capacity:", imp(&map_self3));
+    register_method(g_cls_maptable, "setObject:forKey:", imp(&map_set));
+    register_method(g_cls_maptable, "objectForKey:", imp(&map_get));
+    register_method(g_cls_maptable, "removeObjectForKey:", imp(&map_remove));
+    register_method(g_cls_maptable, "removeAllObjects", imp(&map_clear));
+    register_method(g_cls_maptable, "count", imp(&map_count));
+
+    // UIKit classes that only have to exist: gesture recognizers, bar items, colors, fonts, images
+    for (const char* n : {"UIGestureRecognizer", "UIHoverGestureRecognizer", "UITapGestureRecognizer", "UILongPressGestureRecognizer",
+                          "UIPanGestureRecognizer", "UIPinchGestureRecognizer", "UIRotationGestureRecognizer",
+                          "UISwipeGestureRecognizer", "UIScreenEdgePanGestureRecognizer", "UIBarButtonItem"}) {
+        objc::ObjcClass* c = ensure_class(n, nsobj, sizeof(objc::ObjcObject));
+        register_method(c, "init", imp(&ui_self));
+        register_method(c, "initWithTarget:action:", imp(&ui_self2));
+        register_method(c, "initWithCustomView:", imp(&ui_self1));
+        register_method(c, "initWithBarButtonSystemItem:target:action:", imp(&ui_self3));
+        register_method(c, "initWithTitle:style:target:action:", imp(+[](objc::ObjcObject* s, objc::SEL, void*, int64_t, void*, void*) -> void* { return s; }));
+    }
+    for (const char* n : {"UIColor", "UIFont", "UIImage"}) {
+        objc::ObjcClass* c = ensure_class(n, nsobj, sizeof(objc::ObjcObject));
+        auto same = +[](objc::ObjcClass* k, objc::SEL) -> void* { return placeholder_of(k); };
+        auto same1 = +[](objc::ObjcClass* k, objc::SEL, double) -> void* { return placeholder_of(k); };
+        auto same_ref = +[](objc::ObjcClass* k, objc::SEL, void*) -> void* { return placeholder_of(k); };
+        for (const char* m : {"clearColor", "blackColor", "whiteColor", "redColor", "grayColor", "darkGrayColor", "lightGrayColor"})
+            register_class_method(c, m, imp(same));
+        for (const char* m : {"systemFontOfSize:", "boldSystemFontOfSize:", "italicSystemFontOfSize:"})
+            register_class_method(c, m, imp(same1));
+        register_class_method(c, "colorWithRed:green:blue:alpha:", imp(+[](objc::ObjcClass* k, objc::SEL, double, double, double, double) -> void* { return placeholder_of(k); }));
+        register_class_method(c, "colorWithWhite:alpha:", imp(+[](objc::ObjcClass* k, objc::SEL, double, double) -> void* { return placeholder_of(k); }));
+        register_class_method(c, "fontWithName:size:", imp(+[](objc::ObjcClass* k, objc::SEL, void*, double) -> void* { return placeholder_of(k); }));
+        register_class_method(c, "imageNamed:", imp(same_ref));
+    }
+    // views that only have to exist; initWithFrame: is UIView's
+    for (const char* n : {"UIControl", "UITextField", "UITextView", "UIToolbar", "UILabel", "UIImageView", "UIButton",
+                          "UIActivityIndicatorView", "UIScrollView"}) {
+        ensure_class(n, g_cls_view, size_of(g_cls_view));
+    }
+    register_method(g_cls_screen, "coordinateSpace", imp(&screen_coord_space));
+    register_method(g_cls_screen, "fixedCoordinateSpace", imp(&screen_coord_space));
+    register_method(g_cls_screen, "convertRect:toCoordinateSpace:", imp(&coord_identity));
+    register_method(g_cls_screen, "convertRect:fromCoordinateSpace:", imp(&coord_identity));
+    register_method(g_cls_screen, "convertPoint:toCoordinateSpace:", imp(&coord_identity_pt));
+    register_method(g_cls_screen, "convertPoint:fromCoordinateSpace:", imp(&coord_identity_pt));
+    register_method(g_cls_screen, "setCurrentMode:", imp(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    register_method(g_cls_screen, "setOverscanCompensation:", imp(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
 
     // NSBundle.bundlePath of an iOS app
     if (objc::ObjcClass* bundle = find_class("NSBundle")) {
