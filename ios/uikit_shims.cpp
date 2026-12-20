@@ -436,6 +436,60 @@ int ui_application_main(int argc, char** argv, void* principal_name, void* deleg
     send<void>(g_app, "run");
     return 0;
 }
+// getsectiondata(mh, segname, sectname, &size): the section's address in memory (its addr moved by the image's slide).
+// UnityFramework calls it without checking for NULL; it is a weak import, so an unimplemented one is a call through 0.
+uint8_t* ui_getsectiondata(const uint8_t* mh, const char* seg, const char* sect, unsigned long* size) {
+    if (size) *size = 0;
+    if (!mh || !seg || !sect) return nullptr;
+    uint32_t magic = 0, ncmds = 0;
+    std::memcpy(&magic, mh, 4);
+    std::memcpy(&ncmds, mh + 16, 4);
+    if (magic != 0xfeedfacfu) return nullptr;
+    intptr_t slide = 0;
+    bool have_slide = false;
+    const uint8_t* p = mh + 32;
+    for (uint32_t i = 0; i < ncmds && !have_slide; ++i) {
+        uint32_t cmd = 0, csize = 0;
+        std::memcpy(&cmd, p, 4);
+        std::memcpy(&csize, p + 4, 4);
+        if (cmd == 0x19) {  // LC_SEGMENT_64 that maps the start of the file (__TEXT)
+            uint64_t vmaddr = 0, fileoff = 0, filesize = 0;
+            std::memcpy(&vmaddr, p + 24, 8);
+            std::memcpy(&fileoff, p + 40, 8);
+            std::memcpy(&filesize, p + 48, 8);
+            if (fileoff == 0 && filesize != 0) {
+                slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(vmaddr);
+                have_slide = true;
+            }
+        }
+        if (csize == 0) break;
+        p += csize;
+    }
+    if (!have_slide) return nullptr;
+    p = mh + 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        uint32_t cmd = 0, csize = 0;
+        std::memcpy(&cmd, p, 4);
+        std::memcpy(&csize, p + 4, 4);
+        if (cmd == 0x19 && std::strncmp(reinterpret_cast<const char*>(p + 8), seg, 16) == 0) {
+            uint32_t nsects = 0;
+            std::memcpy(&nsects, p + 64, 4);
+            const uint8_t* sp = p + 72;  // section_64 entries, 80 bytes each
+            for (uint32_t k = 0; k < nsects; ++k, sp += 80) {
+                if (std::strncmp(reinterpret_cast<const char*>(sp), sect, 16) != 0) continue;
+                uint64_t addr = 0, sz = 0;
+                std::memcpy(&addr, sp + 32, 8);
+                std::memcpy(&sz, sp + 40, 8);
+                if (size) *size = static_cast<unsigned long>(sz);
+                return reinterpret_cast<uint8_t*>(static_cast<intptr_t>(addr) + slide);
+            }
+            return nullptr;
+        }
+        if (csize == 0) break;
+        p += csize;
+    }
+    return nullptr;
+}
 bool ui_false_fn() { return false; }
 void ui_noop_fn() {}
 }  // namespace
@@ -552,6 +606,8 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     register_method(ui_app, "endBackgroundTask:", imp(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
     register_method(ui_app, "backgroundTimeRemaining", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.7976931348623157e308; }));
     register_method(ui_app, "supportedInterfaceOrientationsForWindow:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> uint64_t { return 24; }));
+    register_method(ui_app, "connectedScenes", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return send<void*>(find_class("NSSet"), "set"); }));
+    register_method(ui_app, "openSessions", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return send<void*>(find_class("NSSet"), "set"); }));
     register_method(ui_app, "preferredContentSizeCategory", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("UICTContentSizeCategoryL"); }));
 
     // UIScreen
@@ -680,6 +736,7 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
 
     // C symbols and constants
     resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_getsectiondata", reinterpret_cast<void*>(&ui_getsectiondata));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsVoiceOverRunning", reinterpret_cast<void*>(&ui_false_fn));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsReduceMotionEnabled", reinterpret_cast<void*>(&ui_false_fn));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityPostNotification", reinterpret_cast<void*>(&ui_noop_fn));
