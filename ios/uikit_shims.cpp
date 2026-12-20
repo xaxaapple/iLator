@@ -24,6 +24,7 @@
 #include "../core/logger.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "../darwin/darwin_abi.hpp"
 #include "frameworks_core.hpp"
 
 extern "C" void* darwin_dlopen(const char* path, int mode);  // the runtime's dlopen (darwin_sysctl_env.cpp)
@@ -123,15 +124,14 @@ struct TouchObj : objc::ObjcObject {
     int64_t taps = 1;
     void* view = nullptr;
 };
-TouchObj* g_touch = nullptr;
-bool g_touch_down = false;
+std::unordered_map<int, TouchObj*> g_touches;  // fingers on the screen, by Android pointer id (main thread only)
 
 void* new_mutable_set() {
     return send<void*>(send<void*>(find_class("NSMutableSet"), "alloc"), "init");
 }
 void* touch_set() {
     void* set = new_mutable_set();
-    if (g_touch && g_touch_down) send<void>(set, "addObject:", static_cast<void*>(g_touch));
+    for (auto& kv : g_touches) send<void>(set, "addObject:", static_cast<void*>(kv.second));
     return set;
 }
 Point touch_loc(objc::ObjcObject* self, objc::SEL, void*) {
@@ -341,12 +341,15 @@ void* dbundle_principalClass(objc::ObjcObject* self, objc::SEL) {
     return c;
 }
 
-// --- touches: the Android pointer -> one UITouch ----------------------------------------------------------------------
-struct PendingTouch { int phase; float nx, ny; };
+// --- touches: every Android finger is a UITouch ------------------------------------------------------------------------
+// ControlsView sends each pointer (id, phase, position as a fraction of the picture) for an iOS game; the left mouse button
+// of a control scheme is still turned into finger 1000 for a scheme that moves the pointer.
+struct PendingTouch { int id; int phase; float nx, ny; };  // phase: 0 began, 1 moved, 3 ended, 4 cancelled
 std::mutex g_touch_mtx;
 std::deque<PendingTouch> g_touch_q;
 float g_last_nx = 0.5f, g_last_ny = 0.5f;
 bool g_pointer_down = false;
+constexpr int kMouseFinger = 1000;
 
 void* find_touch_view() {
     std::lock_guard lock(g_mtx);
@@ -360,34 +363,39 @@ void* find_touch_view() {
 void deliver_touch(const PendingTouch& p) {
     void* view = find_touch_view();
     if (!view) return;
-    if (!g_touch) g_touch = static_cast<TouchObj*>(objc::alloc_object(g_cls_touch, sizeof(TouchObj)));
     if (!g_event) g_event = objc::alloc_object(g_cls_event, sizeof(objc::ObjcObject));
     const Rect b = screen_bounds();
-    g_touch->px = g_touch->x;
-    g_touch->py = g_touch->y;
-    g_touch->x = p.nx * b.w;
-    g_touch->y = p.ny * b.h;
-    g_touch->ts = now_seconds();
-    g_touch->view = view;
-    const char* sel = "touchesMoved:withEvent:";
+    TouchObj* t = nullptr;
+    auto it = g_touches.find(p.id);
     if (p.phase == 0) {
-        g_touch->px = g_touch->x;
-        g_touch->py = g_touch->y;
-        g_touch->phase = 0;
-        g_touch_down = true;
-        sel = "touchesBegan:withEvent:";
-    } else if (p.phase == 3) {
-        g_touch->phase = 3;
-        sel = "touchesEnded:withEvent:";
+        t = static_cast<TouchObj*>(objc::alloc_object(g_cls_touch, sizeof(TouchObj)));
+        g_touches[p.id] = t;
+        t->x = p.nx * b.w;
+        t->y = p.ny * b.h;
+        t->px = t->x;
+        t->py = t->y;
+    } else if (it != g_touches.end()) {
+        t = it->second;
+        t->px = t->x;
+        t->py = t->y;
+        t->x = p.nx * b.w;
+        t->y = p.ny * b.h;
     } else {
-        g_touch->phase = 1;
+        return;  // a move or an end of a finger that never began
     }
-    void* set = touch_set();
-    if (p.phase == 3) {  // the set of a touch that ends still holds it
-        send<void>(set, "addObject:", static_cast<void*>(g_touch));
+    t->ts = now_seconds();
+    t->view = view;
+    const char* sel = "touchesMoved:withEvent:";
+    switch (p.phase) {
+        case 0: t->phase = 0; sel = "touchesBegan:withEvent:"; break;
+        case 3: t->phase = 3; sel = "touchesEnded:withEvent:"; break;
+        case 4: t->phase = 4; sel = "touchesCancelled:withEvent:"; break;
+        default: t->phase = 1; break;
     }
-    if (responds(view, sel)) send<void, void*, void*>(view, sel, set, g_event);
-    if (p.phase == 3) g_touch_down = false;
+    void* changed = new_mutable_set();
+    send<void>(changed, "addObject:", static_cast<void*>(t));
+    if (responds(view, sel)) send<void, void*, void*>(view, sel, changed, g_event);
+    if (p.phase == 3 || p.phase == 4) g_touches.erase(p.id);
 }
 
 // --- UIApplicationMain --------------------------------------------------------------------------------------------------
@@ -558,6 +566,79 @@ void* placeholder_of(objc::ObjcClass* c) {
 Rect coord_identity(objc::ObjcObject*, objc::SEL, Rect r, void*) { return r; }
 Point coord_identity_pt(objc::ObjcObject*, objc::SEL, Point p, void*) { return p; }
 void* screen_coord_space(objc::ObjcObject* self, objc::SEL) { return self; }
+// --- CADisplayLink: what drives a Unity iOS game's frames (UnityDisplayLink). Fired by an NSTimer on the main thread. -----------
+struct LinkObj : objc::ObjcObject {
+    void* target;
+    objc::SEL sel;
+    void* timer;
+    int64_t fps;     // preferredFramesPerSecond; 0 = the default
+    double ts, dur;
+    bool paused, valid;
+};
+struct FrameRateRange { float minimum, maximum, preferred; };
+objc::ObjcClass* g_cls_link = nullptr;
+double link_interval(const LinkObj* l) {
+    double fps = l->fps > 0 ? static_cast<double>(l->fps) : 60.0;
+    return 1.0 / fps;
+}
+void* link_make(objc::ObjcClass*, objc::SEL, void* target, objc::SEL sel) {
+    auto* l = static_cast<LinkObj*>(objc::alloc_object(g_cls_link, sizeof(LinkObj)));
+    if (target) objc::retain_object(static_cast<objc::ObjcObject*>(target));
+    l->target = target;
+    l->sel = sel;
+    l->timer = nullptr;
+    l->fps = 0;
+    l->ts = 0;
+    l->dur = 1.0 / 60.0;
+    l->paused = false;
+    l->valid = true;
+    return l;
+}
+void link_fire(objc::ObjcObject* self, objc::SEL, void*) {
+    auto* l = static_cast<LinkObj*>(self);
+    if (!l->valid || l->paused || !l->target) return;
+    l->ts = now_seconds();
+    l->dur = link_interval(l);
+    send<void, void*>(l->target, l->sel, static_cast<void*>(l));
+}
+void link_stop(LinkObj* l) {
+    if (void* t = l->timer) {
+        l->timer = nullptr;
+        send<void>(t, "invalidate");
+    }
+}
+void link_start(LinkObj* l) {
+    link_stop(l);
+    if (!l->valid) return;
+    l->timer = send<void*, double, void*, objc::SEL, void*, bool>(
+        find_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", link_interval(l),
+        static_cast<void*>(l), objc::register_selector("mlrDisplayLinkFire:"), nullptr, true);
+}
+void link_add(objc::ObjcObject* self, objc::SEL, void*, void*) { link_start(static_cast<LinkObj*>(self)); }
+void link_remove(objc::ObjcObject* self, objc::SEL, void*, void*) { link_stop(static_cast<LinkObj*>(self)); }
+void link_invalidate(objc::ObjcObject* self, objc::SEL) {
+    auto* l = static_cast<LinkObj*>(self);
+    l->valid = false;
+    link_stop(l);
+}
+void link_setFps(objc::ObjcObject* self, objc::SEL, int64_t fps) {
+    auto* l = static_cast<LinkObj*>(self);
+    l->fps = fps;
+    if (l->timer) link_start(l);
+}
+void link_setRange(objc::ObjcObject* self, objc::SEL, FrameRateRange r) {
+    const float want = r.preferred > 0 ? r.preferred : r.maximum;
+    link_setFps(self, nullptr, want > 0 ? static_cast<int64_t>(want + 0.5f) : 0);
+}
+
+// GameKitWrapper.framework (Unity's Apple GameKit package) is Swift; without a Swift runtime its first object is nil and the
+// first field read faults (the 2026-12-20 23:01 crash, GameKitWrapper+0x18764 on an IL2CPP thread). Game Center is not here
+// anyway: every function the game binds from it is a stub that does nothing and returns 0 (false / nil / 0 players).
+long gamekit_stub() { return 0; }
+void* gamekit_lookup(const char* symbol) {
+    (void)symbol;
+    return reinterpret_cast<void*>(&gamekit_stub);
+}
 bool ui_false_fn() { return false; }
 void ui_noop_fn() {}
 }  // namespace
@@ -578,23 +659,29 @@ std::string uikit_remap_path(const std::string& path) {
     return path;
 }
 
+void uikit_touch(int id, int phase, float nx, float ny) {
+    if (!uikit_active() || !std::isfinite(nx) || !std::isfinite(ny)) return;
+    std::lock_guard lock(g_touch_mtx);
+    if (g_touch_q.size() > 4096) return;
+    g_touch_q.push_back({id, phase, nx, ny});
+}
 void uikit_note_pointer(float nx, float ny) {
     if (!uikit_active() || !std::isfinite(nx) || !std::isfinite(ny)) return;
     std::lock_guard lock(g_touch_mtx);
     g_last_nx = nx;
     g_last_ny = ny;
-    if (g_pointer_down) g_touch_q.push_back({1, nx, ny});
+    if (g_pointer_down) g_touch_q.push_back({kMouseFinger, 1, nx, ny});
 }
 void uikit_note_button(int button, bool down) {
     if (!uikit_active() || button != kMouseLeft) return;
     std::lock_guard lock(g_touch_mtx);
     if (down == g_pointer_down) return;
     g_pointer_down = down;
-    g_touch_q.push_back({down ? 0 : 3, g_last_nx, g_last_ny});
+    g_touch_q.push_back({kMouseFinger, down ? 0 : 3, g_last_nx, g_last_ny});
 }
 void uikit_pump() {
     if (!uikit_active()) return;
-    for (int n = 0; n < 64; ++n) {
+    for (int n = 0; n < 256; ++n) {
         PendingTouch p;
         {
             std::lock_guard lock(g_touch_mtx);
@@ -795,6 +882,25 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     register_method(ui_window, "screen", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return screen_main(nullptr, nullptr); }));
     register_method(ui_window, "safeAreaInsets", imp(+[](objc::ObjcObject*, objc::SEL) -> Insets { return {0, 0, 0, 0}; }));
 
+    // CADisplayLink
+    g_cls_link = ensure_class("CADisplayLink", nsobj, sizeof(LinkObj));
+    register_class_method(g_cls_link, "displayLinkWithTarget:selector:", imp(&link_make));
+    register_method(g_cls_link, "mlrDisplayLinkFire:", imp(&link_fire));
+    register_method(g_cls_link, "addToRunLoop:forMode:", imp(&link_add));
+    register_method(g_cls_link, "removeFromRunLoop:forMode:", imp(&link_remove));
+    register_method(g_cls_link, "invalidate", imp(&link_invalidate));
+    register_method(g_cls_link, "setPaused:", imp(+[](objc::ObjcObject* s, objc::SEL, bool p) { static_cast<LinkObj*>(s)->paused = p; }));
+    register_method(g_cls_link, "isPaused", imp(+[](objc::ObjcObject* s, objc::SEL) -> bool { return static_cast<LinkObj*>(s)->paused; }));
+    register_method(g_cls_link, "setPreferredFramesPerSecond:", imp(&link_setFps));
+    register_method(g_cls_link, "preferredFramesPerSecond", imp(+[](objc::ObjcObject* s, objc::SEL) -> int64_t { return static_cast<LinkObj*>(s)->fps; }));
+    register_method(g_cls_link, "setPreferredFrameRateRange:", imp(&link_setRange));
+    register_method(g_cls_link, "timestamp", imp(+[](objc::ObjcObject* s, objc::SEL) -> double { return static_cast<LinkObj*>(s)->ts; }));
+    register_method(g_cls_link, "targetTimestamp", imp(+[](objc::ObjcObject* s, objc::SEL) -> double {
+        auto* l = static_cast<LinkObj*>(s);
+        return l->ts + l->dur;
+    }));
+    register_method(g_cls_link, "duration", imp(+[](objc::ObjcObject* s, objc::SEL) -> double { return static_cast<LinkObj*>(s)->dur; }));
+
     // NSMapTable
     g_cls_maptable = ensure_class("NSMapTable", nsobj, sizeof(MapObj));
     for (const char* n : {"mapTableWithKeyOptions:valueOptions:"}) register_class_method(g_cls_maptable, n, imp(&map_new2));
@@ -868,6 +974,7 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     if (plist_says_ios(app_bundle_dir())) enable_ios_bundle();
 
     // C symbols and constants
+    machlator::darwin::set_dlsym_override("GameKitWrapper", &gamekit_lookup);
     resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_getsectiondata", reinterpret_cast<void*>(&ui_getsectiondata));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsVoiceOverRunning", reinterpret_cast<void*>(&ui_false_fn));

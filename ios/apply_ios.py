@@ -46,6 +46,7 @@ edit(HPP, 'header declarations', 'register_uikit_shims', insert_after(
 // iOS apps (uikit_shims.cpp): UIApplicationMain and the UIKit classes on top of the AppKit shims.
 void register_uikit_shims(loader::SymbolResolver& resolver);
 bool uikit_active();                            // UIApplicationMain has been called
+void uikit_touch(int id, int phase, float nx, float ny);  // any thread: one finger (phase 0 began, 1 moved, 3 ended, 4 cancelled), 0..1
 void uikit_note_pointer(float nx, float ny);    // any thread: the Android pointer, 0..1 from the top left
 void uikit_note_button(int button, bool down);  // any thread: the left button is a finger touching the screen
 void uikit_pump();                              // main thread, every turn of the run loop: delivers queued touches
@@ -136,6 +137,95 @@ def add_fn(s):
         at = s.rfind('\n', 0, at) + 1
     return s[:at] + install_fn + s[at:]
 edit(LIB, 'launcher: installIpa()', 'private fun installIpa(', add_fn)
+
+
+# --- multitouch for iOS games: JNI + Kotlin
+edit('android-app/src/main/cpp/jni_bridge.cpp', 'JNI nativeTouch', 'MachlatorJni_nativeTouch', insert_after(
+    r'machlator::frameworks::push_mouse_button\(static_cast<int>\(button\), down == JNI_TRUE\);\n\}\n',
+    '''
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeTouch(JNIEnv* /*env*/, jclass /*clazz*/, jint id, jint phase, jfloat nx, jfloat ny) {
+    machlator::frameworks::uikit_touch(static_cast<int>(id), static_cast<int>(phase), nx, ny);
+}
+'''))
+edit('android-app/src/main/kotlin/com/K1rAQu/Machlator/MachlatorJni.kt', 'Kotlin nativeTouch', 'fun nativeTouch(', insert_after(
+    r'external fun nativeMouseButton\(button: Int, down: Boolean\)\n',
+    '''
+    /** An iOS game: one finger as a UITouch. phase 0 began, 1 moved, 3 ended, 4 cancelled; nx, ny a fraction of the picture. */
+    @JvmStatic
+    external fun nativeTouch(id: Int, phase: Int, nx: Float, ny: Float)
+'''))
+
+CV = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/ControlsView.kt'
+edit(CV, 'ControlsView: iosTouch flag', 'var iosTouch = false', insert_before(
+    r'[ \t]*var onGearTap: \(\(\) -> Unit\)\? = null',
+    '''    /**
+     * An iOS game: the screen is its touch screen. No pad is drawn (only the gear stays), every finger goes to the game as its
+     * own touch (MachlatorJni.nativeTouch), except one that begins on the gear.
+     */
+    var iosTouch = false
+'''))
+edit(CV, 'ControlsView: touches -> game', 'iosTouchEvent(ev)', lambda s: re.sub(
+    r'(\n[ \t]*)controlTouch\(ev\)(\n[ \t]*// The countdown to the fade)',
+    r'\1if (iosTouch) iosTouchEvent(ev) else controlTouch(ev)\2', s, count=1) if 'iosTouchEvent(ev)' not in s else None)
+edit(CV, 'ControlsView: draw only the gear', 'if (iosTouch && !editing &&', insert_after(
+    r'[ \t]*if \(!editing && !engine\.shown\(it\)\) continue\n',
+    '                if (iosTouch && !editing && it.el.bind != ControlElement.Bind.SETTINGS) continue\n'))
+ios_fn = '''    private val iosGame = HashSet<Int>()  // pointer ids that went to the game (the others belong to the gear)
+
+    private fun iosTouchEvent(ev: MotionEvent) {
+        val now = SystemClock.uptimeMillis()
+        fun send(i: Int, phase: Int) {
+            val p = toGame?.invoke(ev.getX(i), ev.getY(i)) ?: PointF(ev.getX(i) / width.coerceAtLeast(1), ev.getY(i) / height.coerceAtLeast(1))
+            MachlatorJni.nativeTouch(ev.getPointerId(i), phase, p.x.coerceIn(0f, 1f), p.y.coerceIn(0f, 1f))
+        }
+        fun onGear(x: Float, y: Float) = engine.items.any { it.el.bind == ControlElement.Bind.SETTINGS && it.hit(x, y, engine.unit) }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = ev.actionIndex
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(ev)
+                if (onGear(ev.getX(i), ev.getY(i))) {
+                    engine.pointerDown(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
+                } else {
+                    iosGame.add(ev.getPointerId(i))
+                    send(i, 0)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> for (i in 0 until ev.pointerCount) {
+                if (ev.getPointerId(i) in iosGame) send(i, 1) else engine.pointerMove(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val i = ev.actionIndex
+                if (iosGame.remove(ev.getPointerId(i))) send(i, 3) else engine.pointerUp(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                for (i in 0 until ev.pointerCount) if (ev.getPointerId(i) in iosGame) send(i, 4)
+                iosGame.clear()
+                engine.syncPointers(IntArray(0), now)
+            }
+        }
+        schedule()
+        invalidate()
+    }
+
+'''
+def add_ios_fn(s):
+    if 'private fun iosTouchEvent' in s: return None
+    m = re.search(r'\n([ \t]*)/\*\* Neutral state to the game: keys, buttons, latches and sticks released\. \*/', s)
+    if not m: return None
+    return s[:m.start()+1] + ios_fn + s[m.start()+1:]
+edit(CV, 'ControlsView: iosTouchEvent()', 'private fun iosTouchEvent', add_ios_fn)
+
+GA = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt'
+edit(GA, 'GameActivity: an iOS bundle turns iosTouch on', 'controlsView.iosTouch', insert_after(
+    r'[ \t]*controlsView = ControlsView\(this\)\n',
+    '''        controlsView.iosTouch = runCatching {
+            val app = intent.getStringExtra(EXTRA_APP_BUNDLE)
+            app != null && String(java.io.File(app, "Contents/Info.plist").readBytes(), Charsets.ISO_8859_1).let {
+                it.contains("iphoneos") || it.contains("UIDeviceFamily")
+            }
+        }.getOrDefault(false)
+'''))
 
 if failed:
     print('\nFAILED edits:', ', '.join(failed)); sys.exit(1)
