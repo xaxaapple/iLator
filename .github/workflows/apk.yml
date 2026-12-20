@@ -1,0 +1,34 @@
+name: build-apk
+# Debug build of the Machlator APK (same steps as release.yml, without the release signing key).
+# Put this file into your fork of K1rAQu/Machlator (.github/workflows/apk.yml), put the ios/ folder (3 files) in the repository root,
+# and run it from Actions.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add iOS support (ios/apply_ios.py edits the source by function names)
+        run: python3 ios/apply_ios.py
+      - name: Toolchain cache (JDK, Kotlin, Android SDK / NDK)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: apk-toolchain-${{ hashFiles('tools/toolchain.py') }}
+      - name: Build
+        env:
+          MACHLATOR_FULL_SPEED: "1"
+        run: python3 tools/build_apk.py --accept-licenses
+      - name: Checksums
+        run: sha256sum work/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machlator-debug-apk
+          path: work/Machlator.apk
+          if-no-files-found: error
