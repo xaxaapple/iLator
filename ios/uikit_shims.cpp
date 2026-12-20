@@ -1,0 +1,617 @@
+// A thin UIKit layer for iOS apps (an .ipa unpacked by IpaInstaller.kt into the macOS bundle layout).
+//
+// The game's own code is the iOS app's: its UIApplicationDelegate, its UIView / UIViewController / UIWindow users.
+// What it calls in UIKit is answered here, mostly by classes that sit on top of the AppKit shims that already run
+// Unity and Unreal games (UIView is an NSView, UIWindow an NSWindow, UIApplication an NSApplication), so the window,
+// the CAMetalLayer and the run loop are the ones that exist. Anything not implemented is logged by name by the
+// runtime, which is the work list for the next build.
+//
+// Written without a device to run it on: see docs/ios.md for what is known and what is a guess.
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "../core/logger.hpp"
+#include "../loader/symbol_resolver.hpp"
+#include "../objc/objc_runtime.hpp"
+#include "frameworks_core.hpp"
+
+namespace machlator::frameworks {
+namespace {
+constexpr const char* kTag = "UIKit";
+
+struct Rect { double x, y, w, h; };
+struct Point { double x, y; };
+struct Size { double w, h; };
+struct Insets { double top, left, bottom, right; };
+
+template <class R, class... A>
+R send(void* self, const char* sel, A... a) {
+    return reinterpret_cast<R (*)(void*, objc::SEL, A...)>(objc::mlr_objc_msgSend)(self, objc::register_selector(sel), a...);
+}
+bool responds(void* obj, const char* sel) {
+    return obj && send<bool>(obj, "respondsToSelector:", objc::register_selector(sel));
+}
+objc::ObjcClass* find_class(const char* n) { return objc::lookup_class(n); }
+objc::ObjcClass* ensure_class(const char* name, objc::ObjcClass* super, size_t size) {
+    if (objc::ObjcClass* c = objc::lookup_class(name)) return c;
+    return objc::register_class(name, super, size);
+}
+size_t size_of(const objc::ObjcClass* c) { return c ? c->instance_size : sizeof(objc::ObjcObject); }
+
+// A NSString that is made once and kept: the getters below hand the same one back every time.
+void* kept_string(const char* s) {
+    static std::mutex m;
+    static std::unordered_map<std::string, void*> cache;
+    std::lock_guard lock(m);
+    auto it = cache.find(s);
+    if (it != cache.end()) return it->second;
+    void* v = cf_make_string(s);
+    cache.emplace(s, v);
+    return v;
+}
+
+std::atomic<bool> g_active{false};  // UIApplicationMain was called
+std::atomic<int64_t> g_app_state{1};  // UIApplicationState: 0 active, 1 inactive, 2 background
+void* g_app = nullptr;
+bool g_idle_timer_disabled = false;
+int64_t g_badge = 0;
+
+objc::ObjcClass *g_cls_screen, *g_cls_device, *g_cls_touch, *g_cls_event, *g_cls_screen_mode, *g_cls_view, *g_cls_vc;
+objc::ObjcClass* g_cls_nsview = nullptr;
+void* g_screen = nullptr;
+void* g_device = nullptr;
+void* g_event = nullptr;
+
+double screen_scale() {
+    const DisplayConfig d = get_display_config();
+    return d.scale_factor > 1.0f ? d.scale_factor : 3.0;  // an iPhone's @3x unless the screen says otherwise
+}
+Rect screen_bounds() {
+    const DisplayConfig d = get_display_config();
+    const double s = screen_scale();
+    return {0, 0, d.width / s, d.height / s};
+}
+Rect screen_native() {
+    const DisplayConfig d = get_display_config();
+    return {0, 0, static_cast<double>(d.width), static_cast<double>(d.height)};
+}
+double now_seconds() {
+    using namespace std::chrono;
+    return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+}
+
+// --- UIScreen / UIScreenMode -------------------------------------------------------------------------------------
+void* screen_main(objc::ObjcClass*, objc::SEL) {
+    if (!g_screen) g_screen = objc::alloc_object(g_cls_screen, sizeof(objc::ObjcObject));
+    return g_screen;
+}
+void* screen_screens(objc::ObjcClass*, objc::SEL) {
+    return send<void*>(find_class("NSArray"), "arrayWithObject:", screen_main(nullptr, nullptr));
+}
+void* screen_mode(objc::ObjcObject*, objc::SEL) {
+    static void* mode = objc::alloc_object(g_cls_screen_mode, sizeof(objc::ObjcObject));
+    return mode;
+}
+void* screen_modes(objc::ObjcObject* s, objc::SEL) {
+    return send<void*>(find_class("NSArray"), "arrayWithObject:", screen_mode(s, nullptr));
+}
+
+// --- UIDevice ------------------------------------------------------------------------------------------------------
+void* device_current(objc::ObjcClass*, objc::SEL) {
+    if (!g_device) g_device = objc::alloc_object(g_cls_device, sizeof(objc::ObjcObject));
+    return g_device;
+}
+
+// --- UITouch / UIEvent -------------------------------------------------------------------------------------------
+struct TouchObj : objc::ObjcObject {
+    double x = 0, y = 0, px = 0, py = 0, ts = 0;
+    int64_t phase = 0;  // UITouchPhase: 0 began, 1 moved, 2 stationary, 3 ended, 4 cancelled
+    int64_t taps = 1;
+    void* view = nullptr;
+};
+TouchObj* g_touch = nullptr;
+bool g_touch_down = false;
+
+void* new_mutable_set() {
+    return send<void*>(send<void*>(find_class("NSMutableSet"), "alloc"), "init");
+}
+void* touch_set() {
+    void* set = new_mutable_set();
+    if (g_touch && g_touch_down) send<void>(set, "addObject:", static_cast<void*>(g_touch));
+    return set;
+}
+Point touch_loc(objc::ObjcObject* self, objc::SEL, void*) {
+    auto* t = static_cast<TouchObj*>(self);
+    return {t->x, t->y};
+}
+Point touch_prev(objc::ObjcObject* self, objc::SEL, void*) {
+    auto* t = static_cast<TouchObj*>(self);
+    return {t->px, t->py};
+}
+
+// --- UIView / UIViewController / UIWindow bookkeeping --------------------------------------------------------------
+std::mutex g_mtx;
+std::unordered_map<void*, void*> g_layers;       // view -> its layer
+std::unordered_map<void*, void*> g_controller_view;  // controller -> its view
+std::unordered_map<void*, void*> g_window_root;  // window -> rootViewController
+std::vector<void*> g_views;                      // every UIView made, oldest first (touch targets are looked for here)
+std::unordered_map<void*, double> g_view_scale;
+
+bool class_chain_implements(const objc::ObjcClass* c, const char* sel) {
+    for (; c; c = c->superclass) {
+        if (c->from_game && c->methods.find(std::string_view(sel)) != c->methods.end()) return true;
+    }
+    return false;
+}
+
+void* uiview_initWithFrame(objc::ObjcObject* self, objc::SEL op, Rect frame) {
+    objc::ObjcSuper sup{self, g_cls_nsview};
+    void* r = reinterpret_cast<void* (*)(objc::ObjcSuper*, objc::SEL, Rect)>(objc::mlr_objc_msgSendSuper)(&sup, op, frame);
+    if (r) {
+        std::lock_guard lock(g_mtx);
+        g_views.push_back(r);
+    }
+    return r;
+}
+void* uiview_layerClass(objc::ObjcClass*, objc::SEL) {
+    if (objc::ObjcClass* c = find_class("CALayer")) return c;
+    return find_class("CAMetalLayer");
+}
+void* uiview_layer(objc::ObjcObject* self, objc::SEL) {
+    {
+        std::lock_guard lock(g_mtx);
+        auto it = g_layers.find(self);
+        if (it != g_layers.end()) return it->second;
+    }
+    void* cls = send<void*>(self, "class");
+    void* layer_cls = send<void*>(cls, "layerClass");
+    if (!layer_cls) layer_cls = find_class("CAMetalLayer");
+    void* layer = layer_cls == static_cast<void*>(find_class("CAMetalLayer"))
+                      ? send<void*>(layer_cls, "layer")
+                      : send<void*>(send<void*>(layer_cls, "alloc"), "init");
+    if (layer) objc::retain_object(static_cast<objc::ObjcObject*>(layer));
+    std::lock_guard lock(g_mtx);
+    g_layers[self] = layer;
+    return layer;
+}
+double uiview_scale(objc::ObjcObject* self, objc::SEL) {
+    std::lock_guard lock(g_mtx);
+    auto it = g_view_scale.find(self);
+    return it != g_view_scale.end() ? it->second : screen_scale();
+}
+void uiview_setScale(objc::ObjcObject* self, objc::SEL, double s) {
+    std::lock_guard lock(g_mtx);
+    g_view_scale[self] = s;
+}
+
+void* vc_view(objc::ObjcObject* self, objc::SEL) {
+    {
+        std::lock_guard lock(g_mtx);
+        auto it = g_controller_view.find(self);
+        if (it != g_controller_view.end() && it->second) return it->second;
+    }
+    send<void>(self, "loadView");
+    void* v = nullptr;
+    {
+        std::lock_guard lock(g_mtx);
+        auto it = g_controller_view.find(self);
+        if (it != g_controller_view.end()) v = it->second;
+    }
+    if (v && responds(self, "viewDidLoad")) send<void>(self, "viewDidLoad");
+    return v;
+}
+void vc_setView(objc::ObjcObject* self, objc::SEL, void* v) {
+    if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));
+    std::lock_guard lock(g_mtx);
+    g_controller_view[self] = v;
+}
+void vc_loadView(objc::ObjcObject* self, objc::SEL) {  // the default: a plain full-screen UIView
+    void* v = send<void*>(send<void*>(g_cls_view, "alloc"), "initWithFrame:", screen_bounds());
+    vc_setView(self, nullptr, v);
+}
+bool vc_isViewLoaded(objc::ObjcObject* self, objc::SEL) {
+    std::lock_guard lock(g_mtx);
+    auto it = g_controller_view.find(self);
+    return it != g_controller_view.end() && it->second;
+}
+
+void* uiwindow_initWithFrame(objc::ObjcObject* self, objc::SEL, Rect frame) {
+    // NSWindow's designated initialiser: borderless, buffered, not deferred.
+    return send<void*, Rect, uint64_t, uint64_t, bool>(self, "initWithContentRect:styleMask:backing:defer:", frame, 0, 2, false);
+}
+void uiwindow_setRoot(objc::ObjcObject* self, objc::SEL, void* vc) {
+    if (vc) objc::retain_object(static_cast<objc::ObjcObject*>(vc));
+    {
+        std::lock_guard lock(g_mtx);
+        g_window_root[self] = vc;
+    }
+    if (vc) {
+        if (void* v = send<void*>(vc, "view")) send<void>(self, "setContentView:", v);
+    }
+}
+void* uiwindow_root(objc::ObjcObject* self, objc::SEL) {
+    std::lock_guard lock(g_mtx);
+    auto it = g_window_root.find(self);
+    return it != g_window_root.end() ? it->second : nullptr;
+}
+void uiwindow_makeKeyAndVisible(objc::ObjcObject* self, objc::SEL) {
+    void* vc = uiwindow_root(self, nullptr);
+    if (vc) {
+        if (void* v = send<void*>(vc, "view")) send<void>(self, "setContentView:", v);
+        if (responds(vc, "viewWillAppear:")) send<void, bool>(vc, "viewWillAppear:", false);
+        if (responds(vc, "viewWillLayoutSubviews")) send<void>(vc, "viewWillLayoutSubviews");
+        if (responds(vc, "viewDidLayoutSubviews")) send<void>(vc, "viewDidLayoutSubviews");
+    }
+    send<void, void*>(self, "makeKeyAndOrderFront:", nullptr);
+    if (vc && responds(vc, "viewDidAppear:")) send<void, bool>(vc, "viewDidAppear:", false);
+    MLR_LOGI(kTag, "UIWindow %p made key and visible (root controller %p)", static_cast<void*>(self), vc);
+}
+
+// --- NSBundle: an iOS app's bundle root is where its Data / assets are, which the importer put in Resources -------------
+bool g_ios_bundle = false;
+void* g_orig_bundle_path = nullptr;
+bool plist_says_ios(const std::string& app_dir) {
+    std::ifstream f(app_dir + "/Contents/Info.plist", std::ios::binary);
+    if (!f) return false;
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return text.find("iphoneos") != std::string::npos || text.find("UIDeviceFamily") != std::string::npos;
+}
+void* nsbundle_bundlePath(objc::ObjcObject* self, objc::SEL op) {
+    void* orig = g_orig_bundle_path ? reinterpret_cast<void* (*)(objc::ObjcObject*, objc::SEL)>(g_orig_bundle_path)(self, op) : nullptr;
+    if (g_ios_bundle && orig && cf_string_utf8(orig) == app_bundle_dir()) {
+        static void* res = cf_make_string(app_bundle_dir() + "/Contents/Resources");
+        return res;
+    }
+    return orig;
+}
+void enable_ios_bundle() {
+    if (g_ios_bundle) return;
+    g_ios_bundle = true;
+    MLR_LOGI(kTag, "iOS bundle: bundlePath is %s/Contents/Resources", app_bundle_dir().c_str());
+}
+
+// --- touches: the Android pointer -> one UITouch ----------------------------------------------------------------------
+struct PendingTouch { int phase; float nx, ny; };
+std::mutex g_touch_mtx;
+std::deque<PendingTouch> g_touch_q;
+float g_last_nx = 0.5f, g_last_ny = 0.5f;
+bool g_pointer_down = false;
+
+void* find_touch_view() {
+    std::lock_guard lock(g_mtx);
+    for (auto it = g_views.rbegin(); it != g_views.rend(); ++it) {
+        const auto* o = static_cast<const objc::ObjcObject*>(*it);
+        if (o && class_chain_implements(o->isa, "touchesBegan:withEvent:")) return *it;
+    }
+    return nullptr;
+}
+
+void deliver_touch(const PendingTouch& p) {
+    void* view = find_touch_view();
+    if (!view) return;
+    if (!g_touch) g_touch = static_cast<TouchObj*>(objc::alloc_object(g_cls_touch, sizeof(TouchObj)));
+    if (!g_event) g_event = objc::alloc_object(g_cls_event, sizeof(objc::ObjcObject));
+    const Rect b = screen_bounds();
+    g_touch->px = g_touch->x;
+    g_touch->py = g_touch->y;
+    g_touch->x = p.nx * b.w;
+    g_touch->y = p.ny * b.h;
+    g_touch->ts = now_seconds();
+    g_touch->view = view;
+    const char* sel = "touchesMoved:withEvent:";
+    if (p.phase == 0) {
+        g_touch->px = g_touch->x;
+        g_touch->py = g_touch->y;
+        g_touch->phase = 0;
+        g_touch_down = true;
+        sel = "touchesBegan:withEvent:";
+    } else if (p.phase == 3) {
+        g_touch->phase = 3;
+        sel = "touchesEnded:withEvent:";
+    } else {
+        g_touch->phase = 1;
+    }
+    void* set = touch_set();
+    if (p.phase == 3) {  // the set of a touch that ends still holds it
+        send<void>(set, "addObject:", static_cast<void*>(g_touch));
+    }
+    if (responds(view, sel)) send<void, void*, void*>(view, sel, set, g_event);
+    if (p.phase == 3) g_touch_down = false;
+}
+
+// --- UIApplicationMain --------------------------------------------------------------------------------------------------
+void post_notification(const char* name) {
+    void* center = send<void*>(find_class("NSNotificationCenter"), "defaultCenter");
+    if (center) send<void, void*, void*>(center, "postNotificationName:object:", kept_string(name), g_app);
+}
+
+int ui_application_main(int argc, char** argv, void* principal_name, void* delegate_name) {
+    (void)argv;
+    g_active.store(true);
+    if (plist_says_ios(app_bundle_dir())) enable_ios_bundle();
+    const std::string principal = principal_name ? cf_string_utf8(principal_name) : std::string();
+    const std::string delegate = delegate_name ? cf_string_utf8(delegate_name) : std::string();
+    MLR_LOGI(kTag, "UIApplicationMain(argc=%d, principal '%s', delegate '%s')", argc, principal.c_str(), delegate.c_str());
+
+    objc::ObjcClass* app_cls = principal.empty() ? find_class("UIApplication") : find_class(principal.c_str());
+    if (!app_cls) app_cls = find_class("UIApplication");
+    g_app = send<void*>(app_cls, "sharedApplication");
+
+    objc::ObjcClass* dcls = delegate.empty() ? nullptr : find_class(delegate.c_str());
+    if (!dcls) {
+        auto all = objc::game_classes_implementing("application:didFinishLaunchingWithOptions:");
+        if (all.size() == 1) dcls = all[0];
+        else MLR_LOGW(kTag, "no application delegate: '%s' is not a class and %zu classes implement "
+                      "application:didFinishLaunchingWithOptions:", delegate.c_str(), all.size());
+    }
+    void* del = nullptr;
+    if (dcls) {
+        del = send<void*>(send<void*>(dcls, "alloc"), "init");
+        send<void, void*>(g_app, "setDelegate:", del);
+        MLR_LOGI(kTag, "delegate %s %p", dcls->name ? dcls->name : "?", del);
+    }
+    if (del) {
+        if (responds(del, "application:willFinishLaunchingWithOptions:")) {
+            send<bool, void*, void*>(del, "application:willFinishLaunchingWithOptions:", g_app, nullptr);
+        }
+        MLR_LOGI(kTag, "[delegate application:didFinishLaunchingWithOptions:]");
+        const bool ok = send<bool, void*, void*>(del, "application:didFinishLaunchingWithOptions:", g_app, nullptr);
+        MLR_LOGI(kTag, "didFinishLaunchingWithOptions returned %d", ok ? 1 : 0);
+    }
+    post_notification("UIApplicationDidFinishLaunchingNotification");
+    g_app_state.store(0);
+    if (del && responds(del, "applicationDidBecomeActive:")) send<void, void*>(del, "applicationDidBecomeActive:", g_app);
+    post_notification("UIApplicationDidBecomeActiveNotification");
+    send<void>(g_app, "run");
+    return 0;
+}
+bool ui_false_fn() { return false; }
+void ui_noop_fn() {}
+}  // namespace
+
+// ---- called from frameworks_core.cpp ---------------------------------------------------------------------------------------
+bool uikit_active() { return g_active.load(std::memory_order_relaxed); }
+
+void uikit_note_pointer(float nx, float ny) {
+    if (!uikit_active() || !std::isfinite(nx) || !std::isfinite(ny)) return;
+    std::lock_guard lock(g_touch_mtx);
+    g_last_nx = nx;
+    g_last_ny = ny;
+    if (g_pointer_down) g_touch_q.push_back({1, nx, ny});
+}
+void uikit_note_button(int button, bool down) {
+    if (!uikit_active() || button != kMouseLeft) return;
+    std::lock_guard lock(g_touch_mtx);
+    if (down == g_pointer_down) return;
+    g_pointer_down = down;
+    g_touch_q.push_back({down ? 0 : 3, g_last_nx, g_last_ny});
+}
+void uikit_pump() {
+    if (!uikit_active()) return;
+    for (int n = 0; n < 64; ++n) {
+        PendingTouch p;
+        {
+            std::lock_guard lock(g_touch_mtx);
+            if (g_touch_q.empty()) return;
+            p = g_touch_q.front();
+            g_touch_q.pop_front();
+        }
+        deliver_touch(p);
+    }
+}
+void uikit_app_focus(bool active) {
+    if (!uikit_active() || !g_app) return;
+    void* del = send<void*>(g_app, "delegate");
+    g_app_state.store(active ? 0 : 2);
+    if (active) {
+        if (del && responds(del, "applicationWillEnterForeground:")) send<void, void*>(del, "applicationWillEnterForeground:", g_app);
+        post_notification("UIApplicationWillEnterForegroundNotification");
+        if (del && responds(del, "applicationDidBecomeActive:")) send<void, void*>(del, "applicationDidBecomeActive:", g_app);
+        post_notification("UIApplicationDidBecomeActiveNotification");
+    } else {
+        if (del && responds(del, "applicationWillResignActive:")) send<void, void*>(del, "applicationWillResignActive:", g_app);
+        post_notification("UIApplicationWillResignActiveNotification");
+        if (del && responds(del, "applicationDidEnterBackground:")) send<void, void*>(del, "applicationDidEnterBackground:", g_app);
+        post_notification("UIApplicationDidEnterBackgroundNotification");
+    }
+}
+
+void register_uikit_shims(loader::SymbolResolver& resolver) {
+    using objc::register_class_method;
+    using objc::register_method;
+    using IMP = objc::IMP;
+    auto imp = [](auto f) { return reinterpret_cast<IMP>(f); };
+
+    objc::ObjcClass* nsobj = find_class("NSObject");
+    objc::ObjcClass* nsresponder = find_class("NSResponder");
+    objc::ObjcClass* nsapp = find_class("NSApplication");
+    objc::ObjcClass* nswindow = find_class("NSWindow");
+    g_cls_nsview = find_class("NSView");
+    objc::ObjcClass* nsvc = find_class("NSViewController");
+    if (!nsobj) {
+        MLR_LOGW(kTag, "NSObject is not registered yet: UIKit shims not registered");
+        return;
+    }
+    objc::ObjcClass* responder_base = nsresponder ? nsresponder : nsobj;
+    objc::ObjcClass* ui_responder = ensure_class("UIResponder", responder_base, size_of(responder_base));
+    objc::ObjcClass* ui_app = ensure_class("UIApplication", nsapp ? nsapp : ui_responder, size_of(nsapp ? nsapp : ui_responder));
+    objc::ObjcClass* ui_window = ensure_class("UIWindow", nswindow ? nswindow : ui_responder, size_of(nswindow ? nswindow : ui_responder));
+    g_cls_view = ensure_class("UIView", g_cls_nsview ? g_cls_nsview : ui_responder, size_of(g_cls_nsview ? g_cls_nsview : ui_responder));
+    g_cls_vc = ensure_class("UIViewController", nsvc ? nsvc : ui_responder, size_of(nsvc ? nsvc : ui_responder));
+    g_cls_screen = ensure_class("UIScreen", nsobj, sizeof(objc::ObjcObject));
+    g_cls_screen_mode = ensure_class("UIScreenMode", nsobj, sizeof(objc::ObjcObject));
+    g_cls_device = ensure_class("UIDevice", nsobj, sizeof(objc::ObjcObject));
+    g_cls_touch = ensure_class("UITouch", nsobj, sizeof(TouchObj));
+    g_cls_event = ensure_class("UIEvent", nsobj, sizeof(objc::ObjcObject));
+
+    // UIApplication
+    register_method(ui_app, "applicationState", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return g_app_state.load(); }));
+    register_method(ui_app, "isIdleTimerDisabled", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return g_idle_timer_disabled; }));
+    register_method(ui_app, "setIdleTimerDisabled:", imp(+[](objc::ObjcObject*, objc::SEL, bool v) { g_idle_timer_disabled = v; }));
+    register_method(ui_app, "statusBarOrientation", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 3; }));
+    register_method(ui_app, "isStatusBarHidden", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(ui_app, "setStatusBarHidden:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(ui_app, "setStatusBarHidden:withAnimation:", imp(+[](objc::ObjcObject*, objc::SEL, bool, int64_t) {}));
+    register_method(ui_app, "setStatusBarStyle:", imp(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
+    register_method(ui_app, "canOpenURL:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> bool { return false; }));
+    register_method(ui_app, "openURL:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> bool { return false; }));
+    register_method(ui_app, "openURL:options:completionHandler:", imp(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));
+    register_method(ui_app, "beginReceivingRemoteControlEvents", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(ui_app, "endReceivingRemoteControlEvents", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(ui_app, "registerForRemoteNotifications", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(ui_app, "isRegisteredForRemoteNotifications", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+    register_method(ui_app, "isProtectedDataAvailable", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(ui_app, "applicationIconBadgeNumber", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return g_badge; }));
+    register_method(ui_app, "setApplicationIconBadgeNumber:", imp(+[](objc::ObjcObject*, objc::SEL, int64_t n) { g_badge = n; }));
+    register_method(ui_app, "beginBackgroundTaskWithExpirationHandler:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> uint64_t { return 1; }));
+    register_method(ui_app, "beginBackgroundTaskWithName:expirationHandler:", imp(+[](objc::ObjcObject*, objc::SEL, void*, void*) -> uint64_t { return 1; }));
+    register_method(ui_app, "endBackgroundTask:", imp(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+    register_method(ui_app, "backgroundTimeRemaining", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.7976931348623157e308; }));
+    register_method(ui_app, "supportedInterfaceOrientationsForWindow:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> uint64_t { return 24; }));
+    register_method(ui_app, "preferredContentSizeCategory", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("UICTContentSizeCategoryL"); }));
+
+    // UIScreen
+    register_class_method(g_cls_screen, "mainScreen", imp(&screen_main));
+    register_class_method(g_cls_screen, "screens", imp(&screen_screens));
+    register_method(g_cls_screen, "bounds", imp(+[](objc::ObjcObject*, objc::SEL) -> Rect { return screen_bounds(); }));
+    register_method(g_cls_screen, "applicationFrame", imp(+[](objc::ObjcObject*, objc::SEL) -> Rect { return screen_bounds(); }));
+    register_method(g_cls_screen, "nativeBounds", imp(+[](objc::ObjcObject*, objc::SEL) -> Rect { return screen_native(); }));
+    register_method(g_cls_screen, "scale", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return screen_scale(); }));
+    register_method(g_cls_screen, "nativeScale", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return screen_scale(); }));
+    register_method(g_cls_screen, "maximumFramesPerSecond", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t {
+        const float hz = get_display_config().refresh_hz;
+        return static_cast<int64_t>(hz > 1.0f ? hz + 0.5f : 60.0f);
+    }));
+    register_method(g_cls_screen, "brightness", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.5; }));
+    register_method(g_cls_screen, "setBrightness:", imp(+[](objc::ObjcObject*, objc::SEL, double) {}));
+    register_method(g_cls_screen, "currentMode", imp(&screen_mode));
+    register_method(g_cls_screen, "preferredMode", imp(&screen_mode));
+    register_method(g_cls_screen, "availableModes", imp(&screen_modes));
+    register_method(g_cls_screen_mode, "size", imp(+[](objc::ObjcObject*, objc::SEL) -> Size {
+        const Rect r = screen_native();
+        return {r.w, r.h};
+    }));
+    register_method(g_cls_screen_mode, "pixelAspectRatio", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0; }));
+
+    // UIDevice
+    register_class_method(g_cls_device, "currentDevice", imp(&device_current));
+    register_method(g_cls_device, "systemVersion", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("18.5"); }));
+    register_method(g_cls_device, "systemName", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iOS"); }));
+    register_method(g_cls_device, "model", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iPhone"); }));
+    register_method(g_cls_device, "localizedModel", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iPhone"); }));
+    register_method(g_cls_device, "name", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iPhone"); }));
+    register_method(g_cls_device, "userInterfaceIdiom", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 0; }));
+    register_method(g_cls_device, "orientation", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 3; }));
+    register_method(g_cls_device, "isGeneratingDeviceOrientationNotifications", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_device, "beginGeneratingDeviceOrientationNotifications", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_device, "endGeneratingDeviceOrientationNotifications", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_device, "isMultitaskingSupported", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_device, "isBatteryMonitoringEnabled", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+    register_method(g_cls_device, "setBatteryMonitoringEnabled:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_device, "batteryLevel", imp(+[](objc::ObjcObject*, objc::SEL) -> float { return -1.0f; }));
+    register_method(g_cls_device, "batteryState", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 0; }));
+
+    // UITouch / UIEvent
+    register_method(g_cls_touch, "locationInView:", imp(&touch_loc));
+    register_method(g_cls_touch, "preciseLocationInView:", imp(&touch_loc));
+    register_method(g_cls_touch, "previousLocationInView:", imp(&touch_prev));
+    register_method(g_cls_touch, "precisePreviousLocationInView:", imp(&touch_prev));
+    register_method(g_cls_touch, "phase", imp(+[](objc::ObjcObject* s, objc::SEL) -> int64_t { return static_cast<TouchObj*>(s)->phase; }));
+    register_method(g_cls_touch, "tapCount", imp(+[](objc::ObjcObject* s, objc::SEL) -> int64_t { return static_cast<TouchObj*>(s)->taps; }));
+    register_method(g_cls_touch, "timestamp", imp(+[](objc::ObjcObject* s, objc::SEL) -> double { return static_cast<TouchObj*>(s)->ts; }));
+    register_method(g_cls_touch, "view", imp(+[](objc::ObjcObject* s, objc::SEL) -> void* { return static_cast<TouchObj*>(s)->view; }));
+    register_method(g_cls_touch, "type", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 0; }));
+    register_method(g_cls_touch, "majorRadius", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 10.0; }));
+    register_method(g_cls_touch, "majorRadiusTolerance", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0; }));
+    register_method(g_cls_touch, "force", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.0; }));
+    register_method(g_cls_touch, "maximumPossibleForce", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0; }));
+    register_method(g_cls_event, "allTouches", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return touch_set(); }));
+    register_method(g_cls_event, "touchesForView:", imp(+[](objc::ObjcObject*, objc::SEL, void*) -> void* { return touch_set(); }));
+    register_method(g_cls_event, "type", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 0; }));
+    register_method(g_cls_event, "timestamp", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return now_seconds(); }));
+
+    // UIView
+    register_class_method(g_cls_view, "layerClass", imp(&uiview_layerClass));
+    register_method(g_cls_view, "initWithFrame:", imp(&uiview_initWithFrame));
+    register_method(g_cls_view, "layer", imp(&uiview_layer));
+    register_method(g_cls_view, "contentScaleFactor", imp(&uiview_scale));
+    register_method(g_cls_view, "setContentScaleFactor:", imp(&uiview_setScale));
+    register_method(g_cls_view, "safeAreaInsets", imp(+[](objc::ObjcObject*, objc::SEL) -> Insets { return {0, 0, 0, 0}; }));
+    register_method(g_cls_view, "setMultipleTouchEnabled:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_view, "isMultipleTouchEnabled", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_view, "setExclusiveTouch:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_view, "setUserInteractionEnabled:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_view, "isUserInteractionEnabled", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_view, "setOpaque:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_view, "setBackgroundColor:", imp(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    register_method(g_cls_view, "setAlpha:", imp(+[](objc::ObjcObject*, objc::SEL, double) {}));
+    register_method(g_cls_view, "setContentMode:", imp(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
+    register_method(g_cls_view, "setClipsToBounds:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_view, "setNeedsLayout", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_view, "layoutIfNeeded", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_view, "setNeedsDisplay", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+
+    // UIViewController
+    register_method(g_cls_vc, "view", imp(&vc_view));
+    register_method(g_cls_vc, "setView:", imp(&vc_setView));
+    register_method(g_cls_vc, "loadView", imp(&vc_loadView));
+    register_method(g_cls_vc, "isViewLoaded", imp(&vc_isViewLoaded));
+    register_method(g_cls_vc, "init", imp(+[](objc::ObjcObject* s, objc::SEL) -> void* { return s; }));
+    register_method(g_cls_vc, "initWithNibName:bundle:", imp(+[](objc::ObjcObject* s, objc::SEL, void*, void*) -> void* { return s; }));
+    register_method(g_cls_vc, "supportedInterfaceOrientations", imp(+[](objc::ObjcObject*, objc::SEL) -> uint64_t { return 24; }));
+    register_method(g_cls_vc, "shouldAutorotate", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_vc, "prefersStatusBarHidden", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_vc, "prefersHomeIndicatorAutoHidden", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
+    register_method(g_cls_vc, "viewDidLoad", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_vc, "viewWillAppear:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_vc, "viewDidAppear:", imp(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+    register_method(g_cls_vc, "viewWillLayoutSubviews", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+    register_method(g_cls_vc, "viewDidLayoutSubviews", imp(+[](objc::ObjcObject*, objc::SEL) {}));
+
+    // UIWindow
+    register_method(ui_window, "initWithFrame:", imp(&uiwindow_initWithFrame));
+    register_method(ui_window, "setRootViewController:", imp(&uiwindow_setRoot));
+    register_method(ui_window, "rootViewController", imp(&uiwindow_root));
+    register_method(ui_window, "makeKeyAndVisible", imp(&uiwindow_makeKeyAndVisible));
+    register_method(ui_window, "setWindowLevel:", imp(+[](objc::ObjcObject*, objc::SEL, double) {}));
+    register_method(ui_window, "screen", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return screen_main(nullptr, nullptr); }));
+    register_method(ui_window, "safeAreaInsets", imp(+[](objc::ObjcObject*, objc::SEL) -> Insets { return {0, 0, 0, 0}; }));
+
+    // NSBundle.bundlePath of an iOS app
+    if (objc::ObjcClass* bundle = find_class("NSBundle")) {
+        auto it = bundle->methods.find(std::string_view("bundlePath"));
+        if (it != bundle->methods.end()) g_orig_bundle_path = it->second;
+        register_method(bundle, "bundlePath", imp(&nsbundle_bundlePath));
+    }
+    if (plist_says_ios(app_bundle_dir())) enable_ios_bundle();
+
+    // C symbols and constants
+    resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
+    resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsVoiceOverRunning", reinterpret_cast<void*>(&ui_false_fn));
+    resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsReduceMotionEnabled", reinterpret_cast<void*>(&ui_false_fn));
+    resolver.register_host_library_symbol("UIKit", "_UIAccessibilityPostNotification", reinterpret_cast<void*>(&ui_noop_fn));
+    for (const char* name : {"UIApplicationDidBecomeActiveNotification", "UIApplicationWillResignActiveNotification",
+                             "UIApplicationDidEnterBackgroundNotification", "UIApplicationWillEnterForegroundNotification",
+                             "UIApplicationWillTerminateNotification", "UIApplicationDidFinishLaunchingNotification",
+                             "UIApplicationDidReceiveMemoryWarningNotification", "UIDeviceOrientationDidChangeNotification",
+                             "UIApplicationDidChangeStatusBarOrientationNotification", "UIScreenDidConnectNotification",
+                             "UIScreenDidDisconnectNotification", "UIKeyboardWillShowNotification",
+                             "UIKeyboardWillHideNotification", "UIKeyboardDidShowNotification",
+                             "UIKeyboardDidHideNotification", "UIKeyboardWillChangeFrameNotification"}) {
+        auto** slot = new void*(cf_make_string(name));
+        resolver.register_host_library_symbol("UIKit", std::string("_") + name, slot);
+    }
+    MLR_LOGI(kTag, "UIKit shims registered (UIApplicationMain, UIApplication, UIWindow, UIView, UIViewController, UIScreen, "
+             "UIDevice, UITouch, UIEvent)");
+}
+
+}  // namespace machlator::frameworks
