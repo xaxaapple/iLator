@@ -29,6 +29,7 @@
 extern "C" void* darwin_dlopen(const char* path, int mode);  // the runtime's dlopen (darwin_sysctl_env.cpp)
 
 namespace machlator::frameworks {
+std::string uikit_remap_path(const std::string& path);
 namespace {
 constexpr const char* kTag = "UIKit";
 
@@ -308,7 +309,8 @@ bool dbundle_load_impl(objc::ObjcObject* self) {
         if (dot != std::string::npos) exe.erase(dot);
     }
     bool ok = false;
-    for (const std::string& path : {base + "/" + exe, base + "/Contents/MacOS/" + exe}) {
+    const std::string real = uikit_remap_path(base);  // bundlePath says Resources/Frameworks, the files are in MacOS/Frameworks
+    for (const std::string& path : {real + "/" + exe, real + "/Contents/MacOS/" + exe}) {
         if (::access(path.c_str(), F_OK) != 0) continue;
         MLR_LOGI(kTag, "-[NSBundle load] %s: dlopen(%s)", base.c_str(), path.c_str());
         ok = darwin_dlopen(path.c_str(), 2) != nullptr;
