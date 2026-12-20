@@ -703,6 +703,16 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
 
     // UIDevice
     register_class_method(g_cls_device, "currentDevice", imp(&device_current));
+    // A stable-for-this-run vendor identifier. Unity reads [[[UIDevice currentDevice] identifierForVendor] UUIDString] and
+    // strlen()s it: a nil there was the crash of the 2026-12-20 18:47 log.
+    register_method(g_cls_device, "identifierForVendor", imp(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        static void* uuid = [] {
+            void* u = send<void*>(find_class("NSUUID"), "UUID");
+            if (u) objc::retain_object(static_cast<objc::ObjcObject*>(u));
+            return u;
+        }();
+        return uuid;
+    }));
     register_method(g_cls_device, "systemVersion", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("18.5"); }));
     register_method(g_cls_device, "systemName", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iOS"); }));
     register_method(g_cls_device, "model", imp(+[](objc::ObjcObject*, objc::SEL) -> void* { return kept_string("iPhone"); }));
