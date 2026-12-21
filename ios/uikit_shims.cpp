@@ -7,6 +7,7 @@
 // runtime, which is the work list for the next build.
 //
 // Written without a device to run it on: see docs/ios.md for what is known and what is a guess.
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -631,6 +632,38 @@ void link_setRange(objc::ObjcObject* self, objc::SEL, FrameRateRange r) {
     link_setFps(self, nullptr, want > 0 ? static_cast<int64_t>(want + 0.5f) : 0);
 }
 
+// --- weak libSystem imports that an iOS build of Unity calls without testing them for NULL ---------------------------------
+// (_NXGetLocalArchInfo: the CPU's name for SystemInfo, with "<unknown>" as the fallback; _vm_map). A weak import that the
+// runtime does not provide is a null pointer, and calling it is PC = 0 (x16 = 0 in the 2026-12-21 07:53 crash).
+struct NXArchInfo {
+    const char* name;
+    int32_t cputype;
+    int32_t cpusubtype;
+    int32_t byteorder;  // NX_LittleEndian = 1
+    const char* description;
+};
+const NXArchInfo* ui_NXGetLocalArchInfo() {
+    static const NXArchInfo info = {"arm64", 0x0100000c, 0, 1, "arm64"};
+    return &info;
+}
+// vm_map(task, &address, size, mask, flags, object, offset, copy, cur_prot, max_prot, inheritance): the anonymous case only.
+int ui_vm_map(uint32_t, uint64_t* address, uint64_t size, uint64_t mask, int flags, uint32_t object, uint64_t, int,
+              int cur_prot, int, int) {
+    (void)mask;
+    if (!address || size == 0) return 4;  // KERN_INVALID_ARGUMENT
+    if (object != 0) return 46;           // KERN_NOT_SUPPORTED: a memory object (a mapped file or a port)
+    const bool anywhere = (flags & 1) != 0;  // VM_FLAGS_ANYWHERE
+    int prot = 0;
+    if (cur_prot & 1) prot |= PROT_READ;
+    if (cur_prot & 2) prot |= PROT_WRITE;
+    if (cur_prot & 4) prot |= PROT_EXEC;
+    void* want = anywhere ? nullptr : reinterpret_cast<void*>(*address);
+    void* r = ::mmap(want, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | (anywhere ? 0 : MAP_FIXED), -1, 0);
+    if (r == MAP_FAILED) return 3;  // KERN_NO_SPACE
+    *address = reinterpret_cast<uint64_t>(r);
+    return 0;
+}
+
 // GameKitWrapper.framework (Unity's Apple GameKit package) is Swift; without a Swift runtime its first object is nil and the
 // first field read faults (the 2026-12-20 23:01 crash, GameKitWrapper+0x18764 on an IL2CPP thread). Game Center is not here
 // anyway: every function the game binds from it is a stub that does nothing and returns 0 (false / nil / 0 players).
@@ -976,6 +1009,8 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     // C symbols and constants
     machlator::darwin::set_dlsym_override("GameKitWrapper", &gamekit_lookup);
     resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_NXGetLocalArchInfo", reinterpret_cast<void*>(&ui_NXGetLocalArchInfo));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_vm_map", reinterpret_cast<void*>(&ui_vm_map));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_getsectiondata", reinterpret_cast<void*>(&ui_getsectiondata));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsVoiceOverRunning", reinterpret_cast<void*>(&ui_false_fn));
     resolver.register_host_library_symbol("UIKit", "_UIAccessibilityIsReduceMotionEnabled", reinterpret_cast<void*>(&ui_false_fn));
