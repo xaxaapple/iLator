@@ -91,8 +91,9 @@ edit('runtime/darwin/darwin_errno_fs.cpp', 'path remap for iOS bundles (use)', '
 # imports from it becomes the runtime's zero-returning stubs (the same as for a crash reporter library, which is "as if absent").
 edit('runtime/loader/dyld_compat.cpp', 'skip mapping GameKitWrapper', 'a Swift plugin without a Swift runtime', insert_before(
     r'[ \t]*if \(is_crash_reporter\(dep\.name\)\) \{',
-    '''        if (dylib_basename(dep.name) == "GameKitWrapper") {
-            MLR_LOGI(kTag, "Bundled dylib %s is a Swift plugin without a Swift runtime (Game Center): not mapped, as if absent",
+    '''        if (const std::string swift_plugin = dylib_basename(dep.name);
+            swift_plugin == "GameKitWrapper" || swift_plugin == "CoreHapticsWrapper") {
+            MLR_LOGI(kTag, "Bundled dylib %s is a Swift plugin without a Swift runtime (Game Center / haptics): not mapped, as if absent",
                      dep.name.c_str());
             continue;
         }
