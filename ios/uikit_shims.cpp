@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -664,6 +665,53 @@ int ui_vm_map(uint32_t, uint64_t* address, uint64_t size, uint64_t mask, int fla
     return 0;
 }
 
+// --- a minimal Swift runtime: object allocation and reference counting, nothing that needs type metadata -----------------
+// The code of an iOS build that is written in Swift (a few helpers in UnityFramework, the ad SDKs of HeadOn) calls these; without
+// them swift_allocObject is a stub that returns 0, and the first store into the "object" faults (UnityFramework+0x4e098: 
+// a 24-byte box, swift_allocObject(metadata, 0x18, 7), then str xzr, [x21, #16]).
+// Objects are never freed (retain / release do nothing): small and leaking, but it runs. Anything that needs real metadata
+// (swift_getGenericMetadata, swift_getTypeByMangledName..., swift_dynamicCast, witness tables, async tasks) is still missing.
+void* sw_allocObject(void* metadata, size_t size, size_t align_mask) {
+    size_t align = align_mask + 1;
+    if (align < 16) align = 16;
+    if (size < 16) size = 16;
+    size = (size + align - 1) & ~(align - 1);
+    void* p = ::aligned_alloc(align, size);
+    if (!p) return nullptr;
+    std::memset(p, 0, size);
+    auto* w = static_cast<uintptr_t*>(p);
+    w[0] = reinterpret_cast<uintptr_t>(metadata);
+    w[1] = 3;  // inline refcount of a new object: unowned 1, pure Swift dealloc
+    return p;
+}
+void* sw_initObject(void* metadata, void* object) {  // swift_initStackObject / swift_initStaticObject
+    auto* w = static_cast<uintptr_t*>(object);
+    w[0] = reinterpret_cast<uintptr_t>(metadata);
+    w[1] = 3;
+    return object;
+}
+void* sw_identity(void* o) { return o; }
+void* sw_identity_n(void* o, uint32_t) { return o; }
+void sw_nop1(void*) {}
+void sw_nop_n(void*, uint32_t) {}
+void sw_nop3(void*, size_t, size_t) {}
+bool sw_unique(void*) { return true; }
+void* sw_slowAlloc(size_t size, size_t align_mask) {
+    const size_t align = align_mask + 1;
+    return align <= 16 ? ::malloc(size ? size : 1) : ::aligned_alloc(align, (size + align - 1) & ~(align - 1));
+}
+void sw_slowDealloc(void* p, size_t, size_t) { ::free(p); }
+void sw_beginAccess(void*, void*, uintptr_t, void*) {}
+void sw_endAccess(void*) {}
+void sw_once(uintptr_t* predicate, void (*fn)(void*), void* context) {
+    static std::mutex m;
+    if (__atomic_load_n(predicate, __ATOMIC_ACQUIRE) == ~uintptr_t(0)) return;
+    std::lock_guard lock(m);
+    if (*predicate == ~uintptr_t(0)) return;
+    fn(context);
+    __atomic_store_n(predicate, ~uintptr_t(0), __ATOMIC_RELEASE);
+}
+
 // GameKitWrapper.framework (Unity's Apple GameKit package) is Swift; without a Swift runtime its first object is nil and the
 // first field read faults (the 2026-12-20 23:01 crash, GameKitWrapper+0x18764 on an IL2CPP thread). Game Center is not here
 // anyway: every function the game binds from it is a stub that does nothing and returns 0 (false / nil / 0 players).
@@ -1009,6 +1057,27 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     // C symbols and constants
     machlator::darwin::set_dlsym_override("GameKitWrapper", &gamekit_lookup);
     resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
+    {
+        auto sw = [&](const char* name, void* fn) { resolver.register_host_library_symbol("libswiftCore.dylib", name, fn); };
+        sw("_swift_allocObject", reinterpret_cast<void*>(&sw_allocObject));
+        sw("_swift_initStackObject", reinterpret_cast<void*>(&sw_initObject));
+        sw("_swift_initStaticObject", reinterpret_cast<void*>(&sw_initObject));
+        for (const char* n : {"_swift_retain", "_swift_bridgeObjectRetain", "_swift_errorRetain", "_swift_unknownObjectRetain",
+                              "_swift_nonatomic_retain"}) sw(n, reinterpret_cast<void*>(&sw_identity));
+        for (const char* n : {"_swift_retain_n", "_swift_unknownObjectRetain_n", "_swift_bridgeObjectRetain_n"})
+            sw(n, reinterpret_cast<void*>(&sw_identity_n));
+        for (const char* n : {"_swift_release", "_swift_bridgeObjectRelease", "_swift_errorRelease", "_swift_unknownObjectRelease",
+                              "_swift_setDeallocating", "_swift_nonatomic_release"}) sw(n, reinterpret_cast<void*>(&sw_nop1));
+        for (const char* n : {"_swift_release_n", "_swift_unknownObjectRelease_n", "_swift_bridgeObjectRelease_n"})
+            sw(n, reinterpret_cast<void*>(&sw_nop_n));
+        for (const char* n : {"_swift_deallocObject", "_swift_deallocClassInstance"}) sw(n, reinterpret_cast<void*>(&sw_nop3));
+        sw("_swift_isUniquelyReferenced_nonNull_native", reinterpret_cast<void*>(&sw_unique));
+        sw("_swift_slowAlloc", reinterpret_cast<void*>(&sw_slowAlloc));
+        sw("_swift_slowDealloc", reinterpret_cast<void*>(&sw_slowDealloc));
+        sw("_swift_beginAccess", reinterpret_cast<void*>(&sw_beginAccess));
+        sw("_swift_endAccess", reinterpret_cast<void*>(&sw_endAccess));
+        sw("_swift_once", reinterpret_cast<void*>(&sw_once));
+    }
     resolver.register_host_library_symbol("libSystem.B.dylib", "_NXGetLocalArchInfo", reinterpret_cast<void*>(&ui_NXGetLocalArchInfo));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_vm_map", reinterpret_cast<void*>(&ui_vm_map));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_getsectiondata", reinterpret_cast<void*>(&ui_getsectiondata));
