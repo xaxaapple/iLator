@@ -93,6 +93,16 @@ edit('runtime/loader/dyld_compat.cpp', 'skip mapping GameKitWrapper', 'a Swift p
     r'[ \t]*if \(is_crash_reporter\(dep\.name\)\) \{',
     '''        // Unity's Apple plugins (GameKitWrapper, CoreHapticsWrapper, GameControllerWrapper ...) are Swift frameworks named
         // <Something>Wrapper; there is no Swift runtime here, so their objects are nil and their first field read faults.
+        // Ad and analytics SDKs that an iOS game links: Swift and web views that cannot run here (HeadOn). Not mapped, so
+        // what the game imports from them becomes the runtime's zero-returning stubs and no ad is shown.
+        if (const std::string sdk = dylib_basename(dep.name);
+            dep.name.rfind("@rpath/", 0) == 0 &&
+            (sdk == "AppLovinSDK" || sdk == "HyprMX" || sdk == "InMobiSDK" || sdk == "TenjinSDK" || sdk == "LofeltHaptics" ||
+             sdk == "FBAEMKit" || sdk.rfind("FBSDK", 0) == 0)) {
+            MLR_LOGI(kTag, "Bundled dylib %s is an ad / analytics / haptics SDK that cannot run here: not mapped, as if absent",
+                     dep.name.c_str());
+            continue;
+        }
         if (const std::string swift_plugin = dylib_basename(dep.name);
             swift_plugin.size() > 7 && swift_plugin.compare(swift_plugin.size() - 7, 7, "Wrapper") == 0 &&
             dep.name.find("/Frameworks/") == std::string::npos && dep.name.rfind("@rpath/", 0) == 0) {
@@ -118,6 +128,10 @@ edit(SY, 'sysctl: iOS declaration', 'bool uikit_ios_bundle();', insert_before(
 edit(SY, 'sysctl: hw.machine of an iPhone', '"iPhone17,3"', lambda s: s.replace(
     'return write_sysctl_str(oldp, oldlenp, "arm64");\n    }\n    if (k == "hw.model") {\n        return write_sysctl_str(oldp, oldlenp, "Mac14,2");',
     'return write_sysctl_str(oldp, oldlenp, machlator::frameworks::uikit_ios_bundle() ? "iPhone17,3" : "arm64");\n    }\n    if (k == "hw.model") {\n        return write_sysctl_str(oldp, oldlenp, machlator::frameworks::uikit_ios_bundle() ? "D47AP" : "Mac14,2");', 1))
+
+# --- HeadOn imports hundreds of Swift data symbols: 4096 zeroed slots ran out (7842 "Data slot region full" lines)
+edit('runtime/core/trampoline_pool.cpp', 'more data slots for unresolved imports', 'kDataSlots = 32768', lambda s: s.replace(
+    'constexpr size_t kDataSlots = 4096;', 'constexpr size_t kDataSlots = 32768;', 1))
 
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
