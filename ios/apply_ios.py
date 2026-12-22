@@ -102,6 +102,14 @@ edit('runtime/loader/dyld_compat.cpp', 'skip mapping GameKitWrapper', 'a Swift p
         }
 '''))
 
+GR = 'runtime/game/game_runner.cpp'
+edit(GR, 'game runner: image patch declaration', 'void uikit_patch_image(machlator::loader::LoadedImage& img);', insert_before(
+    r'\nnamespace machlator::game \{\n',
+    '\nnamespace machlator::frameworks { void uikit_patch_image(machlator::loader::LoadedImage& img); }\n'))
+edit(GR, 'game runner: patch UnityFramework when mapped', 'frameworks::uikit_patch_image(img);', insert_after(
+    r'dyld\.set_image_mapped_hook\(\[cfg\]\(loader::LoadedImage& img\) \{[^\n]*\n',
+    '        frameworks::uikit_patch_image(img);  // an iOS build of Unity: a Swift entry point that cannot run here\n'))
+
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
             val ipas = runCatching {

@@ -27,6 +27,8 @@
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../game/verified_patch.hpp"
+#include "../loader/macho_mapper.hpp"
 #include "frameworks_core.hpp"
 
 extern "C" void* darwin_dlopen(const char* path, int mode);  // the runtime's dlopen (darwin_sysctl_env.cpp)
@@ -788,6 +790,22 @@ void uikit_app_focus(bool active) {
         if (del && responds(del, "applicationDidEnterBackground:")) send<void, void*>(del, "applicationDidEnterBackground:", g_app);
         post_notification("UIApplicationDidEnterBackgroundNotification");
     }
+}
+
+// UnityFramework of POOLS (Unity 6000.3.24, UUID 0c9266cc-60e8-35f1-890f-2f5c69be2777): the Swift function at +0x45b00 is called by
+// IL2CPP code on a worker thread; its Swift code builds String(describing:), Dictionary and Hasher values from generic metadata
+// (swift_getTypeByMangledNameInContext, swift_getMetatypeMetadata ...), which no minimal Swift runtime provides: it faulted
+// at +0x1e75c. The function returns 0 at once ("mov x0, #0; ret"); the words are compared first, so another build is left alone.
+void uikit_patch_image(loader::LoadedImage& img) {
+    static const char kSuffix[] = "/UnityFramework.framework/UnityFramework";
+    const std::string& p = img.parsed.path;
+    const size_t n = sizeof(kSuffix) - 1;
+    if (p.size() < n || p.compare(p.size() - n, n, kSuffix) != 0) return;
+    static const game::VerifiedInsnPatch words[] = {
+        {"UnityFramework Swift entry +0x45b00 returns 0 (1/2)", 0x45b00, 0xa9be4ff4, 0xd2800000},
+        {"UnityFramework Swift entry +0x45b00 returns 0 (2/2)", 0x45b04, 0xa9017bfd, 0xd65f03c0},
+    };
+    game::apply_patch_group(img.base, words, 2, "unity swift entry 45b00");
 }
 
 void register_uikit_shims(loader::SymbolResolver& resolver) {
