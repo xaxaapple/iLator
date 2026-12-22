@@ -804,8 +804,13 @@ void uikit_patch_image(loader::LoadedImage& img) {
     static const game::VerifiedInsnPatch words[] = {
         {"UnityFramework Swift entry +0x45b00 returns 0 (1/2)", 0x45b00, 0xa9be4ff4, 0xd2800000},
         {"UnityFramework Swift entry +0x45b00 returns 0 (2/2)", 0x45b04, 0xa9017bfd, 0xd65f03c0},
+        // The two generic "start a Swift Task" helpers behind the other exported async functions (entries at +0x45be0, +0x46458,
+        // +0x46cd0, +0x47208 and +0x45c04, +0x4647c, +0x46cf4, +0x47318). They return nothing, so "ret" at once is enough;
+        // the completion callbacks of those calls never fire. Faulted at +0x47240 (2026-12-22 08:54).
+        {"UnityFramework Swift task launcher +0x4720c does nothing", 0x4720c, 0xa9bc5ff8, 0xd65f03c0},
+        {"UnityFramework Swift task launcher +0x4731c does nothing", 0x4731c, 0xa9ba6ffc, 0xd65f03c0},
     };
-    game::apply_patch_group(img.base, words, 2, "unity swift entry 45b00");
+    game::apply_patch_group(img.base, words, 4, "unity swift entries");
 }
 
 void register_uikit_shims(loader::SymbolResolver& resolver) {
@@ -999,6 +1004,49 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
         return l->ts + l->dur;
     }));
     register_method(g_cls_link, "duration", imp(+[](objc::ObjcObject* s, objc::SEL) -> double { return static_cast<LinkObj*>(s)->dur; }));
+
+    // AVAudioSession: what Unity's audio asks before it opens its output
+    {
+        objc::ObjcClass* session = ensure_class("AVAudioSession", nsobj, sizeof(objc::ObjcObject));
+        register_class_method(session, "sharedInstance",
+                              imp(+[](objc::ObjcClass* k, objc::SEL) -> void* { return placeholder_of(k); }));
+        register_method(session, "sampleRate", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 48000.0; }));
+        register_method(session, "preferredSampleRate", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 48000.0; }));
+        register_method(session, "IOBufferDuration", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.01; }));
+        register_method(session, "outputLatency", imp(+[](objc::ObjcObject*, objc::SEL) -> double { return 0.01; }));
+        register_method(session, "outputVolume", imp(+[](objc::ObjcObject*, objc::SEL) -> float { return 1.0f; }));
+        register_method(session, "outputNumberOfChannels", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 2; }));
+        register_method(session, "maximumOutputNumberOfChannels", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 2; }));
+        register_method(session, "inputNumberOfChannels", imp(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return 0; }));
+        register_method(session, "isOtherAudioPlaying", imp(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
+        auto ok2 = +[](objc::ObjcObject*, objc::SEL, void*, void** err) -> bool {
+            if (err) *err = nullptr;
+            return true;
+        };
+        for (const char* n : {"setCategory:error:", "setMode:error:"}) register_method(session, n, imp(ok2));
+        register_method(session, "setCategory:withOptions:error:", imp(+[](objc::ObjcObject*, objc::SEL, void*, uint64_t, void** err) -> bool {
+            if (err) *err = nullptr;
+            return true;
+        }));
+        register_method(session, "setCategory:mode:options:error:", imp(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void** err) -> bool {
+            if (err) *err = nullptr;
+            return true;
+        }));
+        register_method(session, "setActive:error:", imp(+[](objc::ObjcObject*, objc::SEL, bool, void** err) -> bool {
+            if (err) *err = nullptr;
+            return true;
+        }));
+        register_method(session, "setActive:withOptions:error:", imp(+[](objc::ObjcObject*, objc::SEL, bool, uint64_t, void** err) -> bool {
+            if (err) *err = nullptr;
+            return true;
+        }));
+        for (const char* n : {"setPreferredSampleRate:error:", "setPreferredIOBufferDuration:error:"}) {
+            register_method(session, n, imp(+[](objc::ObjcObject*, objc::SEL, double, void** err) -> bool {
+                if (err) *err = nullptr;
+                return true;
+            }));
+        }
+    }
 
     // NSMapTable
     g_cls_maptable = ensure_class("NSMapTable", nsobj, sizeof(MapObj));
