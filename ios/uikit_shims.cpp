@@ -154,6 +154,7 @@ std::unordered_map<void*, void*> g_controller_view;  // controller -> its view
 std::unordered_map<void*, void*> g_window_root;  // window -> rootViewController
 std::vector<void*> g_views;                      // every UIView made, oldest first (touch targets are looked for here)
 std::unordered_map<void*, double> g_view_scale;
+std::unordered_map<void*, Rect> g_view_frame;  // UIKit frames are in points; the NSView underneath is in pixels
 
 bool class_chain_implements(const objc::ObjcClass* c, const char* sel) {
     for (; c; c = c->superclass) {
@@ -168,9 +169,36 @@ void* uiview_initWithFrame(objc::ObjcObject* self, objc::SEL op, Rect frame) {
     if (r) {
         std::lock_guard lock(g_mtx);
         g_views.push_back(r);
+        g_view_frame[r] = frame;
     }
     return r;
 }
+// The window's content view is resized by the NSWindow shim to the display in pixels (2344x1080), and Unity took that for
+// points: a 3x render target, an iPad-sized layout and touches that landed in the upper left ninth. UIKit geometry is
+// answered from what UIKit code set (or the screen), in points.
+Rect uiview_frame(objc::ObjcObject* self, objc::SEL) {
+    std::lock_guard lock(g_mtx);
+    auto it = g_view_frame.find(self);
+    if (it != g_view_frame.end() && it->second.w > 0 && it->second.h > 0) return it->second;
+    return screen_bounds();
+}
+Rect uiview_bounds(objc::ObjcObject* self, objc::SEL) {
+    const Rect f = uiview_frame(self, nullptr);
+    return {0, 0, f.w, f.h};
+}
+void uiview_setFrame(objc::ObjcObject* self, objc::SEL op, Rect r) {
+    objc::ObjcSuper sup{self, g_cls_nsview};
+    reinterpret_cast<void (*)(objc::ObjcSuper*, objc::SEL, Rect)>(objc::mlr_objc_msgSendSuper)(&sup, op, r);
+    std::lock_guard lock(g_mtx);
+    g_view_frame[self] = r;
+}
+void uiview_setBounds(objc::ObjcObject* self, objc::SEL, Rect r) {
+    std::lock_guard lock(g_mtx);
+    Rect& f = g_view_frame[self];
+    f.w = r.w;
+    f.h = r.h;
+}
+Rect uiwindow_bounds(objc::ObjcObject*, objc::SEL) { return screen_bounds(); }
 void* uiview_layerClass(objc::ObjcClass*, objc::SEL) {
     if (objc::ObjcClass* c = find_class("CALayer")) return c;
     return find_class("CAMetalLayer");
@@ -365,8 +393,15 @@ void* find_touch_view() {
 }
 
 void deliver_touch(const PendingTouch& p) {
+    static int logged = 0;  // the first touches, so a log shows where they go
     void* view = find_touch_view();
-    if (!view) return;
+    if (!view) {
+        if (logged < 30) {
+            ++logged;
+            MLR_LOGW(kTag, "touch %d phase %d: no game view implements touchesBegan:withEvent:", p.id, p.phase);
+        }
+        return;
+    }
     if (!g_event) g_event = objc::alloc_object(g_cls_event, sizeof(objc::ObjcObject));
     const Rect b = screen_bounds();
     TouchObj* t = nullptr;
@@ -395,6 +430,12 @@ void deliver_touch(const PendingTouch& p) {
         case 3: t->phase = 3; sel = "touchesEnded:withEvent:"; break;
         case 4: t->phase = 4; sel = "touchesCancelled:withEvent:"; break;
         default: t->phase = 1; break;
+    }
+    if (logged < 30 && p.phase != 1) {
+        ++logged;
+        const auto* o = static_cast<const objc::ObjcObject*>(view);
+        MLR_LOGI(kTag, "touch %d phase %d at %.0f,%.0f of %.0fx%.0f points -> %s %p (%s: %d)", p.id, p.phase, t->x, t->y, b.w, b.h,
+                 o->isa && o->isa->name ? o->isa->name : "?", view, sel, responds(view, sel) ? 1 : 0);
     }
     void* changed = new_mutable_set();
     send<void>(changed, "addObject:", static_cast<void*>(t));
@@ -728,6 +769,7 @@ void ui_noop_fn() {}
 
 // ---- called from frameworks_core.cpp ---------------------------------------------------------------------------------------
 bool uikit_active() { return g_active.load(std::memory_order_relaxed); }
+bool uikit_ios_bundle() { return g_ios_bundle; }
 
 // An iOS app looks for its frameworks under bundlePath/Frameworks, and bundlePath is Contents/Resources here (that is
 // where Data/ is). IpaInstaller keeps Frameworks next to the executable, where the binary's rpath points.
@@ -942,6 +984,12 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     // UIView
     register_class_method(g_cls_view, "layerClass", imp(&uiview_layerClass));
     register_method(g_cls_view, "initWithFrame:", imp(&uiview_initWithFrame));
+    register_method(g_cls_view, "frame", imp(&uiview_frame));
+    register_method(g_cls_view, "bounds", imp(&uiview_bounds));
+    register_method(g_cls_view, "setFrame:", imp(&uiview_setFrame));
+    register_method(g_cls_view, "setBounds:", imp(&uiview_setBounds));
+    register_method(ui_window, "frame", imp(&uiwindow_bounds));
+    register_method(ui_window, "bounds", imp(&uiwindow_bounds));
     register_method(g_cls_view, "layer", imp(&uiview_layer));
     register_method(g_cls_view, "contentScaleFactor", imp(&uiview_scale));
     register_method(g_cls_view, "setContentScaleFactor:", imp(&uiview_setScale));

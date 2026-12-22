@@ -110,6 +110,15 @@ edit(GR, 'game runner: patch UnityFramework when mapped', 'frameworks::uikit_pat
     r'dyld\.set_image_mapped_hook\(\[cfg\]\(loader::LoadedImage& img\) \{[^\n]*\n',
     '        frameworks::uikit_patch_image(img);  // an iOS build of Unity: a Swift entry point that cannot run here\n'))
 
+# --- the device an iOS game sees: Unity picks DPI and layout by hw.machine ("arm64" reads as an unknown, tablet-like device)
+SY = 'runtime/darwin/darwin_sysctl_env.cpp'
+edit(SY, 'sysctl: iOS declaration', 'bool uikit_ios_bundle();', insert_before(
+    r'\nnamespace machlator::darwin',
+    '\nnamespace machlator::frameworks { bool uikit_ios_bundle(); }\n'))
+edit(SY, 'sysctl: hw.machine of an iPhone', '"iPhone17,3"', lambda s: s.replace(
+    'return write_sysctl_str(oldp, oldlenp, "arm64");\n    }\n    if (k == "hw.model") {\n        return write_sysctl_str(oldp, oldlenp, "Mac14,2");',
+    'return write_sysctl_str(oldp, oldlenp, machlator::frameworks::uikit_ios_bundle() ? "iPhone17,3" : "arm64");\n    }\n    if (k == "hw.model") {\n        return write_sysctl_str(oldp, oldlenp, machlator::frameworks::uikit_ios_bundle() ? "D47AP" : "Mac14,2");', 1))
+
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
             val ipas = runCatching {
