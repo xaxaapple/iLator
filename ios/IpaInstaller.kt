@@ -102,7 +102,44 @@ object IpaInstaller {
                 if (rel == exe || (rel.startsWith("Frameworks/") && !rel.contains("."))) target.setExecutable(true, false)
             }
             File(File(contents, "MacOS"), exe).setExecutable(true, false)
+            ensureXmlPlist(File(contents, "Info.plist"))
             return Result(dest, exe, bundleId, done)
+        }
+    }
+
+    /** The runtime reads Info.plist as XML text; an iOS package ships it binary, so it is rewritten as XML (once). */
+    fun ensureXmlPlist(file: File) {
+        if (!file.isFile) return
+        val bytes = file.readBytes()
+        if (bytes.size < 6 || String(bytes, 0, 6, Charsets.US_ASCII) != "bplist") return
+        val out = StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n")
+        writeValue(out, Plist.parseDict(bytes))
+        out.append("</plist>\n")
+        file.writeText(out.toString())
+    }
+
+    private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    private fun writeValue(out: StringBuilder, v: Any?) {
+        when (v) {
+            is Map<*, *> -> {
+                out.append("<dict>\n")
+                for ((k, x) in v) {
+                    if (x == null) continue
+                    out.append("<key>").append(escape(k.toString())).append("</key>\n")
+                    writeValue(out, x)
+                }
+                out.append("</dict>\n")
+            }
+            is List<*> -> {
+                out.append("<array>\n")
+                for (x in v) if (x != null) writeValue(out, x)
+                out.append("</array>\n")
+            }
+            is Boolean -> out.append(if (v) "<true/>\n" else "<false/>\n")
+            is Int, is Long -> out.append("<integer>").append(v.toString()).append("</integer>\n")
+            is Float, is Double -> out.append("<real>").append(v.toString()).append("</real>\n")
+            else -> out.append("<string>").append(escape(v.toString())).append("</string>\n")
         }
     }
 

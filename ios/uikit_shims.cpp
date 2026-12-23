@@ -755,6 +755,42 @@ void sw_once(uintptr_t* predicate, void (*fn)(void*), void* context) {
     __atomic_store_n(predicate, ~uintptr_t(0), __ATOMIC_RELEASE);
 }
 
+// Swift classes that are ObjC classes are their own metadata: these three answer with the argument.
+// swift_getTypeByMangledName...: there is no real metadata, so one stand-in type of size 0 whose value operations do nothing and
+// whose optional is always nil. Code that reads metadata[-1] (the value witness table) then runs on instead of faulting at -8
+// (HeadOn, +[IASDKCore initialize], 2026-12-22).
+void* vw_copy(void* dest, void*, void*) { return dest; }
+void vw_destroy(void*, void*) {}
+unsigned vw_getEnumTag(const void*, unsigned, const void*) { return 1; }  // "the first empty case": nil
+void vw_storeEnumTag(void*, unsigned, unsigned, const void*) {}
+struct ValueWitnessTable {
+    void* initializeBufferWithCopyOfBuffer;
+    void* destroy;
+    void* initializeWithCopy;
+    void* assignWithCopy;
+    void* initializeWithTake;
+    void* assignWithTake;
+    void* getEnumTagSinglePayload;
+    void* storeEnumTagSinglePayload;
+    size_t size;
+    size_t stride;
+    uint32_t flags;
+    uint32_t extra_inhabitants;
+};
+struct StandInType {
+    const ValueWitnessTable* witnesses;  // metadata[-1]
+    uintptr_t kind;                      // the metadata starts here; 0x200 = struct
+    uintptr_t padding[30];
+};
+void* sw_typeByMangledName() {
+    static const ValueWitnessTable table = {
+        reinterpret_cast<void*>(&vw_copy), reinterpret_cast<void*>(&vw_destroy), reinterpret_cast<void*>(&vw_copy),
+        reinterpret_cast<void*>(&vw_copy), reinterpret_cast<void*>(&vw_copy), reinterpret_cast<void*>(&vw_copy),
+        reinterpret_cast<void*>(&vw_getEnumTag), reinterpret_cast<void*>(&vw_storeEnumTag), 0, 1, 7, 0};
+    static StandInType type = {&table, 0x200, {}};
+    return &type.kind;
+}
+
 // GameKitWrapper.framework (Unity's Apple GameKit package) is Swift; without a Swift runtime its first object is nil and the
 // first field read faults (the 2026-12-20 23:01 crash, GameKitWrapper+0x18764 on an IL2CPP thread). Game Center is not here
 // anyway: every function the game binds from it is a stub that does nothing and returns 0 (false / nil / 0 players).
@@ -1191,6 +1227,12 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
         sw("_swift_beginAccess", reinterpret_cast<void*>(&sw_beginAccess));
         sw("_swift_endAccess", reinterpret_cast<void*>(&sw_endAccess));
         sw("_swift_once", reinterpret_cast<void*>(&sw_once));
+        for (const char* n : {"_swift_getInitializedObjCClass", "_swift_getObjCClassMetadata", "_swift_getObjCClassFromMetadata"})
+            sw(n, reinterpret_cast<void*>(&sw_identity));
+        for (const char* n : {"_swift_getTypeByMangledNameInContext", "_swift_getTypeByMangledNameInContext2",
+                              "_swift_getTypeByMangledNameInContextInMetadataState",
+                              "_swift_getTypeByMangledNameInContextInMetadataState2"})
+            sw(n, reinterpret_cast<void*>(&sw_typeByMangledName));
     }
     resolver.register_host_library_symbol("libSystem.B.dylib", "_NXGetLocalArchInfo", reinterpret_cast<void*>(&ui_NXGetLocalArchInfo));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_vm_map", reinterpret_cast<void*>(&ui_vm_map));

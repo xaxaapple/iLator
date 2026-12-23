@@ -133,6 +133,22 @@ edit(SY, 'sysctl: hw.machine of an iPhone', '"iPhone17,3"', lambda s: s.replace(
 edit('runtime/core/trampoline_pool.cpp', 'more data slots for unresolved imports', 'kDataSlots = 32768', lambda s: s.replace(
     'constexpr size_t kDataSlots = 4096;', 'constexpr size_t kDataSlots = 32768;', 1))
 
+# --- Info.plist of an iOS bundle: bundlePath is Contents/Resources, the plist is one level up
+CS = 'runtime/frameworks/darwin_compat_shims.cpp'
+edit(CS, 'Info.plist of an iOS bundle', 'bundle.ends_with("/Contents/Resources")', lambda s: s.replace(
+    'const std::string path = bundle + "/Contents/Info.plist";',
+    'const std::string path = bundle.ends_with("/Contents/Resources") ? bundle + "/../Info.plist" : bundle + "/Contents/Info.plist";'))
+
+# --- Firebase (statically linked into UnityFramework): its +load raises because the runtime does not see the FIRLibrary
+# conformance that a category declares; the exception aborted the game (Suzy Cube). Log and go on for that one reason.
+edit('runtime/frameworks/frameworks_core_extra.inl', 'Firebase registration exception is not fatal', 'find("FIRLibrary")', insert_before(
+    r'    MLR_LOGE\(kTag, "\+\[NSException raise:%s format:\]',
+    """    if (const std::string why = ns_format(cf_string_utf8(fmt).c_str(), va); why.find("FIRLibrary") != std::string::npos) {
+        MLR_LOGW(kTag, "Firebase component registration raised (ignored): %s", why.c_str());
+        return;
+    }
+"""))
+
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
             val ipas = runCatching {
@@ -140,19 +156,19 @@ ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the sam
             }.getOrDefault(emptyList())
             if (ipas.isNotEmpty()) {
                 AlertDialog.Builder(this)
-                    .setTitle(tr("An iOS app package is here", "Здесь лежит пакет iOS-приложения", "Тут лежить пакет iOS-застосунку"))
+                    .setTitle("Здесь лежит пакет iOS-приложения")
                     .setItems(ipas.map { "${it.name} · ${sizeText(it.length())}" }.toTypedArray()) { _, i -> installIpa(ipas[i], folder) }
-                    .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+                    .setNegativeButton("Отмена", null)
                     .show()
                 return
             }
 '''
 edit(LIB, 'launcher: offer .ipa files', 'installIpa(ipas[i], folder)', insert_before(
-    r'[ \t]*AlertDialog\.Builder\(this\)\s*\.setTitle\(tr\("No games found"', ipa_dialog))
+    r'[ \t]*AlertDialog\.Builder\(this\)\s*\.setTitle\((?:tr\("No games found"|str\(R\.string\.no_games_found\))', ipa_dialog))
 install_fn = '''    /** Unpacks an iOS app package next to itself (IpaInstaller) and scans the folder, which then holds a <Name>.app. */
     private fun installIpa(ipa: File, folder: File) {
         val dialog = AlertDialog.Builder(this)
-            .setTitle(tr("Unpacking the iOS app", "Распаковка iOS-приложения", "Розпакування iOS-застосунку"))
+            .setTitle("Распаковка iOS-приложения")
             .setMessage(ipa.name)
             .setCancelable(false)
             .show()
@@ -163,7 +179,7 @@ install_fn = '''    /** Unpacks an iOS app package next to itself (IpaInstaller)
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onSuccess { scanFolder(folder) }.onFailure { e ->
                     AlertDialog.Builder(this)
-                        .setTitle(tr("This package cannot be used", "Этот пакет нельзя использовать", "Цей пакет не можна використати"))
+                        .setTitle("Этот пакет нельзя использовать")
                         .setMessage(e.message ?: e.toString())
                         .setPositiveButton("OK", null)
                         .show()
@@ -215,7 +231,7 @@ edit(CV, 'ControlsView: touches -> game', 'iosTouchEvent(ev)', lambda s: re.sub(
     r'(\n[ \t]*)controlTouch\(ev\)(\n[ \t]*// The countdown to the fade)',
     r'\1if (iosTouch) iosTouchEvent(ev) else controlTouch(ev)\2', s, count=1) if 'iosTouchEvent(ev)' not in s else None)
 edit(CV, 'ControlsView: draw only the gear', 'if (iosTouch && !editing &&', insert_after(
-    r'[ \t]*if \(!editing && !engine\.shown\(it\)\) continue\n',
+    r'[ \t]*if \([^\n]*!engine\.shown\(it\)[^\n]*\) continue\n',
     '                if (iosTouch && !editing && it.el.bind != ControlElement.Bind.SETTINGS) continue\n'))
 ios_fn = '''    private val iosGame = HashSet<Int>()  // pointer ids that went to the game (the others belong to the gear)
 
@@ -271,6 +287,9 @@ edit(GA, 'GameActivity: an iOS bundle turns iosTouch on', 'controlsView.iosTouch
                 it.contains("iphoneos") || it.contains("UIDeviceFamily")
             }
         }.getOrDefault(false)
+        if (controlsView.iosTouch) runCatching {  // the runtime reads Info.plist as XML; iOS ships it binary
+            intent.getStringExtra(EXTRA_APP_BUNDLE)?.let { IpaInstaller.ensureXmlPlist(java.io.File(it, "Contents/Info.plist")) }
+        }
 '''))
 
 if failed:
