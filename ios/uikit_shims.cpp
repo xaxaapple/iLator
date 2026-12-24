@@ -686,6 +686,9 @@ struct NXArchInfo {
     int32_t byteorder;  // NX_LittleEndian = 1
     const char* description;
 };
+void* ui_NSStringFromClass(const objc::ObjcClass* c) {
+    return c && c->name ? cf_make_string(c->name) : nullptr;
+}
 const NXArchInfo* ui_NXGetLocalArchInfo() {
     static const NXArchInfo info = {"arm64", 0x0100000c, 0, 1, "arm64"};
     return &info;
@@ -1207,6 +1210,9 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
     // C symbols and constants
     machlator::darwin::set_dlsym_override("GameKitWrapper", &gamekit_lookup);
     resolver.register_host_library_symbol("UIKit", "_UIApplicationMain", reinterpret_cast<void*>(&ui_application_main));
+    // With the real Swift runtime (Xcode's back-deployment libraries, SwiftRuntime/ next to the executable) none of the
+    // stand-ins below is registered: a registered symbol would win over the library's own.
+    if (::access((app_bundle_dir() + "/Contents/MacOS/SwiftRuntime/libswiftCore.dylib").c_str(), F_OK) != 0)
     {
         auto sw = [&](const char* name, void* fn) { resolver.register_host_library_symbol("libswiftCore.dylib", name, fn); };
         sw("_swift_allocObject", reinterpret_cast<void*>(&sw_allocObject));
@@ -1234,6 +1240,7 @@ void register_uikit_shims(loader::SymbolResolver& resolver) {
                               "_swift_getTypeByMangledNameInContextInMetadataState2"})
             sw(n, reinterpret_cast<void*>(&sw_typeByMangledName));
     }
+    resolver.register_host_library_symbol("Foundation", "_NSStringFromClass", reinterpret_cast<void*>(&ui_NSStringFromClass));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_NXGetLocalArchInfo", reinterpret_cast<void*>(&ui_NXGetLocalArchInfo));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_vm_map", reinterpret_cast<void*>(&ui_vm_map));
     resolver.register_host_library_symbol("libSystem.B.dylib", "_getsectiondata", reinterpret_cast<void*>(&ui_getsectiondata));

@@ -149,6 +149,26 @@ edit('runtime/frameworks/frameworks_core_extra.inl', 'Firebase registration exce
     }
 """))
 
+# --- the real Swift runtime: libswift*.dylib from Xcode (ios/swiftrt/, fetched by the workflow on a macOS runner)
+edit('runtime/loader/dyld_compat.cpp', 'load the real Swift runtime', '/SwiftRuntime/', insert_before(
+    r'        if \(is_apple_system_path\(dep\.name\)\) \{\n',
+    """        if ((dep.name.rfind("/usr/lib/swift/libswift", 0) == 0 || dep.name.rfind("@rpath/libswift", 0) == 0) &&
+            !executable_dir_.empty()) {
+            const std::string real = executable_dir_ + "/SwiftRuntime/" + dylib_basename(dep.name);
+            if (std::filesystem::exists(real)) {
+                const std::string name = dylib_basename(real);
+                std::string e;
+                if (!loading_.count(name) && !by_basename_.count(name) && !load_image_locked(real, e, run_inits)) {
+                    MLR_LOGE(kTag, "Swift runtime library %s did not load: %s", real.c_str(), e.c_str());
+                }
+                continue;
+            }
+        }
+"""))
+edit('tools/build_apk.py', 'APK carries the Swift runtime', '"swiftrt"', lambda s: re.sub(
+    r'\n([ \t]*)\(WORK / "assets" / "licenses"\)\.mkdir\(parents=True\)\n',
+    lambda m: m.group(0) + m.group(1) + 'if Path("ios/swiftrt").is_dir():\n' + m.group(1) + '    shutil.copytree("ios/swiftrt", WORK / "assets" / "swiftrt")\n', s, count=1))
+
 LIB = 'android-app/src/main/kotlin/com/K1rAQu/Machlator/LibraryActivity.kt'
 ipa_dialog = '''            // An iOS app package (.ipa): unpack it into the same layout, then scan the folder again.
             val ipas = runCatching {
@@ -289,6 +309,16 @@ edit(GA, 'GameActivity: an iOS bundle turns iosTouch on', 'controlsView.iosTouch
         }.getOrDefault(false)
         if (controlsView.iosTouch) runCatching {  // the runtime reads Info.plist as XML; iOS ships it binary
             intent.getStringExtra(EXTRA_APP_BUNDLE)?.let { IpaInstaller.ensureXmlPlist(java.io.File(it, "Contents/Info.plist")) }
+        }
+        if (controlsView.iosTouch) runCatching {  // the Swift runtime libraries of the APK, next to the game's executable
+            val dir = java.io.File(intent.getStringExtra(EXTRA_APP_BUNDLE) ?: return@runCatching, "Contents/MacOS/SwiftRuntime")
+            val names = assets.list("swiftrt").orEmpty()
+            if (names.isNotEmpty()) dir.mkdirs()
+            for (name in names) {
+                val out = java.io.File(dir, name)
+                val size = assets.open("swiftrt/$name").use { it.available().toLong() }
+                if (out.length() != size) assets.open("swiftrt/$name").use { input -> out.outputStream().use { input.copyTo(it) } }
+            }
         }
 '''))
 
